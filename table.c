@@ -1070,9 +1070,13 @@ static void db_open(Db *db, const char *path) {
     db->goff = (const u64 *)(db->d + db->h->off_goff); db->gent = (const u32 *)(db->d + db->h->off_gent); db->big = (const u32 *)(db->d + db->h->off_big); db->str = (const char *)(db->d + db->h->off_str);
 }
 typedef struct { u32 child; int ori; i64 x, y; u32 name; } Link;
-typedef struct { Db *db; Link chain[80]; int depth; u64 hits; } Q;
+typedef struct { Db *db; Link chain[80]; int depth; u64 hits, limit; int only_leaf, stop; u64 *count; } Q;
 static void q_emit(Q *q, int leaf) {
     Db *db = q->db; Link *last = &q->chain[q->depth - 1];
+    if (q->only_leaf && !leaf) return;
+    if (q->limit && q->hits >= q->limit) { q->stop = 1; return; }
+    q->hits++;
+    if (q->count) { if (last->child != NOCELL) q->count[last->child]++; return; }
     static const i64 zero[4] = {0, 0, 0, 0}; i64 b[4], t[4];
     const CellRec *cc = last->child == NOCELL ? NULL : &db->cell[last->child];
     if (cc) { b[0] = cc->x0; b[1] = cc->y0; b[2] = cc->x1; b[3] = cc->y1; } else memcpy(b, zero, sizeof b);
@@ -1081,64 +1085,106 @@ static void q_emit(Q *q, int leaf) {
     putchar('\t');
     for (int k = 0; k < q->depth; k++) { Link *l = &q->chain[k]; if (k) putchar('/'); fputs(l->child == NOCELL ? "?" : db->str + db->cell[l->child].name, stdout); }
     printf("\t%s\t%lld\t%lld\t%lld\t%lld\n", leaf ? "leaf" : "not-leaf", (long long)b[0], (long long)b[1], (long long)b[2], (long long)b[3]);
-    q->hits++;
 }
-static u64 q_rec(Q *q, u32 ci, i64 px, i64 py);
-static void q_hit(Q *q, const Place *p, i64 ex, i64 ey, u64 *n, i64 px, i64 py) {
+/* Queries work on a rectangle r = {x0, y0, x1, y1} in the coordinates of the current cell; a point is a rectangle of size 0. */
+static u64 q_rec(Q *q, u32 ci, const i64 *r);
+static void q_hit(Q *q, const Place *p, i64 ex, i64 ey, u64 *n, const i64 *r) {
     Db *db = q->db; (*n)++;
-    if (q->depth >= 79) return;
+    if (q->depth >= 79 || q->stop) return;
     Link *l = &q->chain[q->depth++]; l->child = p->child; l->ori = p->ori; l->x = ex; l->y = ey; l->name = p->name;
     u64 deeper = 0; int haskids = (p->child != NOCELL && db->cell[p->child].np > 0);
-    if (haskids) { i64 lx, ly; pt_inv(px, py, ex, ey, p->ori, &lx, &ly); deeper = q_rec(q, p->child, lx, ly); }
+    if (haskids) {
+        i64 ax, ay, bx, by, cr[4];
+        pt_inv(r[0], r[1], ex, ey, p->ori, &ax, &ay); pt_inv(r[2], r[3], ex, ey, p->ori, &bx, &by);
+        cr[0] = ax < bx ? ax : bx; cr[1] = ay < by ? ay : by; cr[2] = ax > bx ? ax : bx; cr[3] = ay > by ? ay : by;
+        deeper = q_rec(q, p->child, cr);
+    }
     if (!deeper) q_emit(q, !haskids);
     q->depth--;
 }
-static void q_place(Q *q, const Place *p, i64 px, i64 py, u64 *n) {
-    Db *db = q->db; static const i64 zero[4] = {0, 0, 0, 0}; i64 cb[4], ob[4];
+static void child_obox(Db *db, const Place *p, i64 *ob) {
+    static const i64 zero[4] = {0, 0, 0, 0}; i64 cb[4];
     if (p->child == NOCELL) memcpy(cb, zero, sizeof cb); else { const CellRec *cc = &db->cell[p->child]; cb[0] = cc->x0; cb[1] = cc->y0; cb[2] = cc->x1; cb[3] = cc->y1; }
     box_fwd(cb, 0, 0, p->ori, ob);
-    if (!p->rep) { if (px >= p->x + ob[0] && px <= p->x + ob[2] && py >= p->y + ob[1] && py <= p->y + ob[3]) q_hit(q, p, p->x, p->y, n, px, py); return; }
-    const RepRec *r = &db->rep[p->rep - 1];
-    if (r->ay == 0 && r->bx == 0) {
-        /* the two directions are independent: compute directly which elements can contain the point */
-        i64 i0 = 0, i1 = (i64)r->nx - 1, j0 = 0, j1 = (i64)r->ny - 1;
-        i64 lo = px - p->x - ob[2], hi = px - p->x - ob[0];
-        if (r->ax > 0) { i64 a = -fdiv(-lo, r->ax), b = fdiv(hi, r->ax); if (a > i0) i0 = a; if (b < i1) i1 = b; }
-        else if (r->ax < 0) { i64 a = -fdiv(-hi, r->ax), b = fdiv(lo, r->ax); if (a > i0) i0 = a; if (b < i1) i1 = b; }
+}
+static void q_place(Q *q, const Place *p, const i64 *r, u64 *n) {
+    Db *db = q->db; i64 ob[4];
+    if (q->stop) return;
+    child_obox(db, p, ob);
+    if (!p->rep) { if (r[2] >= p->x + ob[0] && r[0] <= p->x + ob[2] && r[3] >= p->y + ob[1] && r[1] <= p->y + ob[3]) q_hit(q, p, p->x, p->y, n, r); return; }
+    const RepRec *rp = &db->rep[p->rep - 1];
+    if (rp->ay == 0 && rp->bx == 0) {
+        /* the two directions are independent: compute directly which elements can touch the rectangle */
+        i64 i0 = 0, i1 = (i64)rp->nx - 1, j0 = 0, j1 = (i64)rp->ny - 1;
+        i64 lo = r[0] - p->x - ob[2], hi = r[2] - p->x - ob[0];
+        if (rp->ax > 0) { i64 a = -fdiv(-lo, rp->ax), b = fdiv(hi, rp->ax); if (a > i0) i0 = a; if (b < i1) i1 = b; }
+        else if (rp->ax < 0) { i64 a = -fdiv(-hi, rp->ax), b = fdiv(lo, rp->ax); if (a > i0) i0 = a; if (b < i1) i1 = b; }
         else if (lo > 0 || hi < 0) return;
-        lo = py - p->y - ob[3]; hi = py - p->y - ob[1];
-        if (r->by > 0) { i64 a = -fdiv(-lo, r->by), b = fdiv(hi, r->by); if (a > j0) j0 = a; if (b < j1) j1 = b; }
-        else if (r->by < 0) { i64 a = -fdiv(-hi, r->by), b = fdiv(lo, r->by); if (a > j0) j0 = a; if (b < j1) j1 = b; }
+        lo = r[1] - p->y - ob[3]; hi = r[3] - p->y - ob[1];
+        if (rp->by > 0) { i64 a = -fdiv(-lo, rp->by), b = fdiv(hi, rp->by); if (a > j0) j0 = a; if (b < j1) j1 = b; }
+        else if (rp->by < 0) { i64 a = -fdiv(-hi, rp->by), b = fdiv(lo, rp->by); if (a > j0) j0 = a; if (b < j1) j1 = b; }
         else if (lo > 0 || hi < 0) return;
-        for (i64 j = j0; j <= j1; j++) for (i64 i = i0; i <= i1; i++) q_hit(q, p, p->x + i * r->ax, p->y + j * r->by, n, px, py);
+        for (i64 j = j0; j <= j1 && !q->stop; j++) for (i64 i = i0; i <= i1 && !q->stop; i++) q_hit(q, p, p->x + i * rp->ax, p->y + j * rp->by, n, r);
     } else {
-        if (r->nx * r->ny > 50000000ull) { fprintf(stderr, "warning: a skewed array with %llu elements was not searched\n", (unsigned long long)(r->nx * r->ny)); return; }
-        for (u64 j = 0; j < r->ny; j++) for (u64 i = 0; i < r->nx; i++) {
-            i64 ex = p->x + (i64)i * r->ax + (i64)j * r->bx, ey = p->y + (i64)i * r->ay + (i64)j * r->by;
-            if (px >= ex + ob[0] && px <= ex + ob[2] && py >= ey + ob[1] && py <= ey + ob[3]) q_hit(q, p, ex, ey, n, px, py);
+        if (rp->nx * rp->ny > 50000000ull) { fprintf(stderr, "warning: a skewed array with %llu elements was not searched\n", (unsigned long long)(rp->nx * rp->ny)); return; }
+        for (u64 j = 0; j < rp->ny && !q->stop; j++) for (u64 i = 0; i < rp->nx && !q->stop; i++) {
+            i64 ex = p->x + (i64)i * rp->ax + (i64)j * rp->bx, ey = p->y + (i64)i * rp->ay + (i64)j * rp->by;
+            if (r[2] >= ex + ob[0] && r[0] <= ex + ob[2] && r[3] >= ey + ob[1] && r[1] <= ey + ob[3]) q_hit(q, p, ex, ey, n, r);
         }
     }
 }
-static u64 q_rec(Q *q, u32 ci, i64 px, i64 py) {
+static u64 q_rec(Q *q, u32 ci, const i64 *r) {
     Db *db = q->db; const CellRec *c = &db->cell[ci]; const Place *base = db->pl + c->p0; u64 n = 0;
-    if (!c->gnx) { for (u64 k = 0; k < c->np; k++) q_place(q, base + k, px, py, &n); return n; }
-    for (u64 k = 0; k < c->nbig; k++) q_place(q, base + db->big[c->boff + k], px, py, &n);
-    if (px < c->gx0 || py < c->gy0) return n;
-    i64 gx = (px - c->gx0) / c->tile, gy = (py - c->gy0) / c->tile;
-    if (gx >= (i64)c->gnx || gy >= (i64)c->gny) return n;
-    const u64 *go = db->goff + c->goff + (u64)gy * c->gnx + (u64)gx;
-    for (u64 k = go[0]; k < go[1]; k++) q_place(q, base + db->gent[c->gent + k], px, py, &n);
+    if (!c->gnx) { for (u64 k = 0; k < c->np && !q->stop; k++) q_place(q, base + k, r, &n); return n; }
+    /* bucket range touched by the rectangle */
+    i64 a0 = r[0] - c->gx0, b0 = r[1] - c->gy0, a1 = r[2] - c->gx0, b1 = r[3] - c->gy0;
+    i64 gx0 = a0 < 0 ? 0 : a0 / c->tile, gy0 = b0 < 0 ? 0 : b0 / c->tile, gx1 = a1 < 0 ? -1 : a1 / c->tile, gy1 = b1 < 0 ? -1 : b1 / c->tile;
+    if (gx1 >= (i64)c->gnx) gx1 = (i64)c->gnx - 1;
+    if (gy1 >= (i64)c->gny) gy1 = (i64)c->gny - 1;
+    u64 nb = (gx1 >= gx0 && gy1 >= gy0) ? (u64)(gx1 - gx0 + 1) * (u64)(gy1 - gy0 + 1) : 0;
+    if (nb > c->np / 4 + 1) { for (u64 k = 0; k < c->np && !q->stop; k++) q_place(q, base + k, r, &n); return n; }   /* most of the cell: a plain scan is cheaper */
+    for (u64 k = 0; k < c->nbig && !q->stop; k++) q_place(q, base + db->big[c->boff + k], r, &n);
+    for (i64 gy = gy0; gy <= gy1 && !q->stop; gy++) for (i64 gx = gx0; gx <= gx1 && !q->stop; gx++) {
+        const u64 *go = db->goff + c->goff + (u64)gy * c->gnx + (u64)gx;
+        for (u64 k = go[0]; k < go[1] && !q->stop; k++) {
+            const Place *p = base + db->gent[c->gent + k];
+            if (nb > 1) {
+                /* a placement listed in several buckets is taken only in the first bucket of its overlap with the query */
+                i64 ob[4], x0, y0; child_obox(db, p, ob); x0 = p->x + ob[0]; y0 = p->y + ob[1];
+                if (p->rep) { const RepRec *rp = &db->rep[p->rep - 1]; i64 xs[3] = {(i64)(rp->nx - 1) * rp->ax, (i64)(rp->ny - 1) * rp->bx, 0}, ys[3] = {(i64)(rp->nx - 1) * rp->ay, (i64)(rp->ny - 1) * rp->by, 0}, lx = 0, ly = 0; xs[2] = xs[0] + xs[1]; ys[2] = ys[0] + ys[1]; for (int t = 0; t < 3; t++) { if (xs[t] < lx) lx = xs[t]; if (ys[t] < ly) ly = ys[t]; } x0 += lx; y0 += ly; }
+                i64 px0 = (x0 - c->gx0) / c->tile, py0 = (y0 - c->gy0) / c->tile;
+                if (gx != (px0 > gx0 ? px0 : gx0) || gy != (py0 > gy0 ? py0 : gy0)) continue;
+            }
+            q_place(q, p, r, &n);
+        }
+    }
     return n;
 }
-static int cmd_at(int argc, char **argv) {
-    const char *path = NULL; double vx = 0, vy = 0; int um = 0, na = 0;
-    for (int k = 0; k < argc; k++) { if (!strcmp(argv[k], "--um")) um = 1; else if (!strcmp(argv[k], "--plain")) { } else if (na == 0) { path = argv[k]; na++; } else if (na == 1) { vx = atof(argv[k]); na++; } else if (na == 2) { vy = atof(argv[k]); na++; } }
-    if (na != 3) die("usage: table at OUT.odb X Y [--um]");
+static i64 to_grid(double v, double unit, int um) { if (!um) return (i64)v; double a = v * unit; return (i64)(a < 0 ? a - 0.5 : a + 0.5); }
+static void print_counts(Q *q) {
+    Db *db = q->db; u64 tot = 0;
+    for (u64 k = 0; k < db->h->ncell; k++) if (q->count[k]) { printf("%llu\t%s\n", (unsigned long long)q->count[k], db->str + db->cell[k].name); tot += q->count[k]; }
+    printf("%llu\t(total)\n", (unsigned long long)tot);
+}
+/* at X Y; region X0 Y0 X1 Y1; flat. Options: --um, --count (counts per cell instead of one line per hit), --limit N, --leaf */
+static int cmd_query(int argc, char **argv, int kind) {
+    const char *path = NULL; double v[4] = {0, 0, 0, 0}; int um = 0, na = 0, count = 0, leaf = (kind == 2); u64 limit = 0; int need = kind == 0 ? 2 : kind == 1 ? 4 : 0;
+    for (int k = 0; k < argc; k++) {
+        if (!strcmp(argv[k], "--um")) um = 1; else if (!strcmp(argv[k], "--plain")) { } else if (!strcmp(argv[k], "--count")) count = 1; else if (!strcmp(argv[k], "--leaf")) leaf = 1;
+        else if (!strcmp(argv[k], "--limit") && k + 1 < argc) limit = strtoull(argv[++k], NULL, 10);
+        else if (!path) path = argv[k]; else if (na < need) v[na++] = atof(argv[k]); else die("too many arguments");
+    }
+    if (!path || na != need) die(kind == 0 ? "usage: table at OUT.odb X Y [--um]" : kind == 1 ? "usage: table region OUT.odb X0 Y0 X1 Y1 [--um] [--leaf] [--count] [--limit N]" : "usage: table flat OUT.odb [--count] [--limit N]");
     Db db; db_open(&db, path);
-    i64 px, py;
-    if (um) { double a = vx * db.h->unit, b = vy * db.h->unit; px = (i64)(a < 0 ? a - 0.5 : a + 0.5); py = (i64)(b < 0 ? b - 0.5 : b + 0.5); } else { px = (i64)vx; py = (i64)vy; }
-    Q q; memset(&q, 0, sizeof q); q.db = &db;
-    q_rec(&q, (u32)db.h->top, px, py);
+    static char obuf[1 << 20]; setvbuf(stdout, obuf, _IOFBF, sizeof obuf);
+    i64 r[4]; const CellRec *t = &db.cell[db.h->top];
+    if (kind == 0) { r[0] = r[2] = to_grid(v[0], db.h->unit, um); r[1] = r[3] = to_grid(v[1], db.h->unit, um); }
+    else if (kind == 1) { i64 a = to_grid(v[0], db.h->unit, um), b = to_grid(v[1], db.h->unit, um), c = to_grid(v[2], db.h->unit, um), d = to_grid(v[3], db.h->unit, um); r[0] = a < c ? a : c; r[1] = b < d ? b : d; r[2] = a > c ? a : c; r[3] = b > d ? b : d; }
+    else { r[0] = t->x0; r[1] = t->y0; r[2] = t->x1; r[3] = t->y1; }
+    Q q; memset(&q, 0, sizeof q); q.db = &db; q.limit = limit; q.only_leaf = leaf;
+    if (count) q.count = xcalloc(db.h->ncell ? db.h->ncell : 1, sizeof(u64));
+    q_rec(&q, (u32)db.h->top, r);
+    if (count) print_counts(&q);
     return 0;
 }
 static int cmd_dump(int argc, char **argv) {
@@ -1256,9 +1302,11 @@ static int cmd_export(int argc, char **argv) { (void)argc; (void)argv; die("this
 #endif
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: table build|at|dump|info|export ...\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: table build|at|region|flat|dump|info|export ...\n"); return 2; }
     if (!strcmp(argv[1], "build")) return cmd_build(argc - 2, argv + 2);
-    if (!strcmp(argv[1], "at")) return cmd_at(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "at")) return cmd_query(argc - 2, argv + 2, 0);
+    if (!strcmp(argv[1], "region")) return cmd_query(argc - 2, argv + 2, 1);
+    if (!strcmp(argv[1], "flat")) return cmd_query(argc - 2, argv + 2, 2);
     if (!strcmp(argv[1], "dump")) return cmd_dump(argc - 2, argv + 2);
     if (!strcmp(argv[1], "info")) return cmd_info(argc - 2, argv + 2);
     if (!strcmp(argv[1], "export")) return cmd_export(argc - 2, argv + 2);

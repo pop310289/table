@@ -4,6 +4,8 @@
     python3 table.py plan  LAYOUT.oas                       # how the work would be split (cell contents are not decoded)
     python3 table.py build LAYOUT.oas OUT.db [--boundary 108/0] [--jobs N] [--top NAME] [--merge] [--top-only]
     python3 table.py at    OUT.db X Y [--um]                # what covers this coordinate
+    python3 table.py region OUT.db X0 Y0 X1 Y1 [--um] [--leaf] [--count] [--limit N]   # what touches this rectangle
+    python3 table.py flat  OUT.db [--count] [--limit N]     # every lowest-level instance with its box in top coordinates
 
 Two table layouts:
   default          cell(id, name, box, box_src, n_place, tile, ox, oy) hierarchy kept: one row per placement record
@@ -2339,41 +2341,77 @@ def _place_fetch(dbpath, db, meta):
     return fetch, close
 
 
-def hat(dbpath, x, y, um=False):
-    """Hier query: descend from the top. Return every deepest path:
-    [{'path': 'core_2/block_7/nand_5', 'cells': 'CORE/BLOCK/NAND', 'cell': 'NAND', 'box': (x0,y0,x1,y1) in top coordinates,
-       'leaf': reached the lowest level, 'chain': (x, y, ori) per level, 'names': instance name per level (a name may contain /)}]"""
+def hregion(dbpath, x0, y0, x1, y1, um=False, leaf_only=False):
+    """Region query with the hierarchy kept: yield every placement that touches the rectangle (x0,y0)-(x1,y1) and has no deeper result below it (same format as hat).
+    A point query is a rectangle of size 0. leaf_only = lowest level only. When a whole cell lies inside the rectangle its placements are read once and reused."""
     db, meta, cellrow = _hopen(dbpath)
     if um:
-        x = round(x * meta['grid_per_um']); y = round(y * meta['grid_per_um'])
+        g = meta['grid_per_um']
+        x0, y0, x1, y1 = round(x0 * g), round(y0 * g), round(x1 * g), round(y1 * g)
+    x0, x1 = min(x0, x1), max(x0, x1)
+    y0, y1 = min(y0, y1), max(y0, y1)
+    cellbox = {r[0]: r[1:] for r in db.execute('select id, x0, y0, x1, y1 from cell')}
     fetch, close = _place_fetch(dbpath, db, meta)
-    q = ('select child, x, y, ori, name, x0, y0, x1, y1 from place where parent=:p and %s '
-         'and x0<=:x and x1>=:x and y0<=:y and y1>=:y')
-    out = []
+    q = ('select child, x, y, ori, name, x0, y0, x1, y1 from place where parent=:p %s '
+         'and x0<=:X1 and x1>=:X0 and y0<=:Y1 and y1>=:Y0')
+    qall = 'select child, x, y, ori, name, x0, y0, x1, y1 from place where parent=:p'
+    cache = {}
+    cached = [0]
 
-    def rec(cell, px, py, chain, depth):
+    def rec(cell, r, chain, depth):
         _, _, T, ox, oy = cellrow[cell]
-        tx, ty = (px - ox) // T, (py - oy) // T
-        tiles = '(%d,%d,%d,%d)' % tuple((tx - a) * 16777216 + (ty - b) for a in (0, 1) for b in (0, 1))
-        rows = fetch(cell, q % ('tile in ' + tiles) + ' union all ' + q % 'tile is null', {'p': cell, 'x': px, 'y': py})
-        for child, cx, cy, ori, name, x0, y0, x1, y1 in rows:
+        cb = cellbox[cell]
+        if r[0] <= cb[0] and r[1] <= cb[1] and r[2] >= cb[2] and r[3] >= cb[3]:
+            rows = cache.get(cell)
+            if rows is None:
+                rows = fetch(cell, qall, {'p': cell})
+                if cached[0] + len(rows) <= 3000000:
+                    cache[cell] = rows
+                    cached[0] += len(rows)
+        else:
+            ta, tb = (r[0] - ox) // T - 1, (r[2] - ox) // T
+            tc, td = (r[1] - oy) // T - 1, (r[3] - oy) // T
+            prm = {'p': cell, 'X0': r[0], 'Y0': r[1], 'X1': r[2], 'Y1': r[3]}
+            if (tb - ta + 1) * (td - tc + 1) <= 64:
+                tiles = ','.join(str(a * 16777216 + b) for a in range(ta, tb + 1) for b in range(tc, td + 1))
+                rows = fetch(cell, q % ('and tile in (%s)' % tiles) + ' union all ' + q % 'and tile is null', prm)
+            else:
+                rows = fetch(cell, q % '', prm)
+        for child, cx, cy, ori, name, bx0, by0, bx1, by1 in rows:
             cname = cellrow[child][0] if child in cellrow else '?'
-            link = chain + [(cx, cy, ori, name if name else '<%s>' % cname, cname, (x0, y0, x1, y1))]
+            link = chain + [(cx, cy, ori, name if name else '<%s>' % cname, cname, (bx0, by0, bx1, by1))]
             deeper = 0
-            if child in cellrow and cellrow[child][1] and depth < 64:
-                lx, ly = pt_inv(px, py, cx, cy, ori)
-                deeper = rec(child, lx, ly, link, depth + 1)
-            if not deeper:
+            haskids = child in cellrow and cellrow[child][1]
+            if haskids and depth < 64:
+                ax, ay = pt_inv(r[0], r[1], cx, cy, ori)
+                bx, by = pt_inv(r[2], r[3], cx, cy, ori)
+                deeper = yield from rec(child, (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)), link, depth + 1)
+            if not deeper and not (leaf_only and haskids):
                 box = link[-1][5]
                 for ax, ay, aori, _, _, _ in reversed(link[:-1]):
                     box = box_fwd(box, ax, ay, aori)
-                out.append({'path': '/'.join(l[3] for l in link), 'cells': '/'.join(l[4] for l in link), 'cell': cname, 'box': box, 'chain': [l[:3] for l in link], 'names': [l[3] for l in link],
-                            'leaf': not (child in cellrow and cellrow[child][1])})
+                yield {'path': '/'.join(l[3] for l in link), 'cells': '/'.join(l[4] for l in link), 'cell': cname, 'box': box, 'chain': [l[:3] for l in link],
+                       'names': [l[3] for l in link], 'leaf': not haskids}
         return len(rows)
 
-    rec(meta['top_id'], x, y, [], 0)
-    close()
-    return out
+    try:
+        yield from rec(meta['top_id'], (x0, y0, x1, y1), [], 0)
+    finally:
+        close()
+
+
+def hat(dbpath, x, y, um=False):
+    """Point query with the hierarchy kept: descend from the top. Return every deepest path:
+    [{'path': 'core_2/block_7/nand_5', 'cells': 'CORE/BLOCK/NAND', 'cell': 'NAND', 'box': (x0,y0,x1,y1) in top coordinates,
+       'leaf': reached the lowest level, 'chain': (x, y, ori) per level, 'names': instance name per level (a name may contain /)}]"""
+    return list(hregion(dbpath, x, y, x, y, um))
+
+
+def top_box(dbpath):
+    db, meta, _ = _hopen(dbpath)
+    r = db.execute('select x0, y0, x1, y1 from cell where id=?', (meta['top_id'],)).fetchone()
+    db.close()
+    return r
 
 
 def leaves(dbpath):
@@ -2429,6 +2467,22 @@ def at(dbpath, x, y, um=False):
     return rows
 
 
+def region_top(dbpath, x0, y0, x1, y1, um=False):
+    """Region query on a --top-only table: yield the instances that touch the rectangle (same format as at)."""
+    db = sqlite3.connect(dbpath)
+    meta = dict(db.execute('select key, value from meta'))
+    names = dict(db.execute('select id, name from master'))
+    db.close()
+    if um:
+        g = meta['grid_per_um']
+        x0, y0, x1, y1 = round(x0 * g), round(y0 * g), round(x1 * g), round(y1 * g)
+    x0, x1 = min(x0, x1), max(x0, x1)
+    y0, y1 = min(y0, y1), max(y0, y1)
+    for name, master, a, b, c, d, ori in read_rows(dbpath, 'inst', 'name, master, x0, y0, x1, y1, ori'):
+        if a <= x1 and c >= x0 and b <= y1 and d >= y0:
+            yield (name, names.get(master), a, b, c, d, ori)
+
+
 def read_rows(dbpath, table, cols):
     """Read all rows of inst or place; works for merged and no-merge output (part files in order)."""
     db = sqlite3.connect(dbpath)
@@ -2456,6 +2510,13 @@ def main(argv=None):
     p.add_argument('--top-only', action='store_true', help='only the direct placements of the top cell, one row per instance; an error if the file has deeper levels')
     p.add_argument('--plain', action='store_true', help='no progress lines or boxes, only a few plain text lines')
     p.add_argument('--merge', action='store_true', help='merge into a single database file (default: every process writes its own part file under DB.parts/)')
+    p = sub.add_parser('region', help='everything that touches a rectangle'); p.add_argument('db')
+    for nm in ('x0', 'y0', 'x1', 'y1'):
+        p.add_argument(nm, type=float)
+    p.add_argument('--um', action='store_true'); p.add_argument('--leaf', action='store_true', help='lowest-level instances only')
+    p.add_argument('--count', action='store_true', help='print a count per cell instead of one line per hit'); p.add_argument('--limit', type=int, default=0)
+    p = sub.add_parser('flat', help='every lowest-level instance with its box in top coordinates'); p.add_argument('db')
+    p.add_argument('--count', action='store_true', help='print a count per cell instead of one line per instance'); p.add_argument('--limit', type=int, default=0)
     p = sub.add_parser('at'); p.add_argument('db'); p.add_argument('x', type=float); p.add_argument('y', type=float)
     p.add_argument('--um', action='store_true'); p.add_argument('--plain', action='store_true', help='one hit per line, tab separated (for programs)')
     a = ap.parse_args(argv)
@@ -2510,6 +2571,37 @@ def main(argv=None):
             build(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge, strict=True)
         else:
             hbuild(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge)
+    elif a.cmd in ('region', 'flat'):
+        if not os.path.isfile(a.db):
+            raise OSError('database not found: %s (run build first)' % a.db)
+        c = sqlite3.connect(a.db)
+        hier = c.execute("select value from meta where key='mode'").fetchone()
+        c.close()
+        ishier = bool(hier and hier[0] == 'hier')
+        if a.cmd == 'flat':
+            box = top_box(a.db) if ishier else (-(1 << 62), -(1 << 62), 1 << 62, 1 << 62)
+            um = False; leaf = True
+        else:
+            um = a.um; leaf = a.leaf
+            box = (a.x0, a.y0, a.x1, a.y1) if um else (int(a.x0), int(a.y0), int(a.x1), int(a.y1))
+        it = hregion(a.db, box[0], box[1], box[2], box[3], um, leaf) if ishier else region_top(a.db, box[0], box[1], box[2], box[3], um)
+        counts = collections.Counter()
+        n = 0
+        w = sys.stdout.write
+        for h in it:
+            if a.limit and n >= a.limit:
+                break
+            n += 1
+            if a.count:
+                counts[h['cell'] if ishier else h[1]] += 1
+            elif ishier:
+                w('\t'.join([h['path'], h['cells'], 'leaf' if h['leaf'] else 'not-leaf'] + [str(v) for v in h['box']]) + '\n')
+            else:
+                w('\t'.join(str(v) for v in h) + '\n')
+        if a.count:
+            for name, v in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0]))):
+                w('%d\t%s\n' % (v, name))
+            w('%d\t(total)\n' % n)
     else:
         if not os.path.isfile(a.db):
             raise OSError('database not found: %s (run build first)' % a.db)
