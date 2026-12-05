@@ -57,8 +57,6 @@ Limits (each prints a warning and is recorded in meta):
   - A top cell without compressed blocks is decoded on one core.
   - Arrays are expanded to one row per element.
 """
-from __future__ import annotations
-
 import argparse
 import collections
 import os
@@ -1279,7 +1277,7 @@ class Meter:
         import subprocess
         try:
             r = subprocess.run(['ps', '-o', 'pid=,rss=,time=', '-p', ','.join(str(x) for x in pids)],
-                               capture_output=True, text=True, timeout=2).stdout
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2).stdout   # no capture_output/text: Python 3.6
         except Exception:
             return out
         for line in r.splitlines():
@@ -2441,7 +2439,8 @@ def read_rows(dbpath, table, cols):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub = ap.add_subparsers(dest='cmd')
+    sub.required = True      # required= as a keyword needs Python 3.7
     p = sub.add_parser('plan'); p.add_argument('oas'); p.add_argument('--jobs', type=int); p.add_argument('--plain', action='store_true')
     p = sub.add_parser('build'); p.add_argument('oas'); p.add_argument('db')
     p.add_argument('--boundary', default='108/0'); p.add_argument('--top'); p.add_argument('--jobs', type=int); p.add_argument('--tmp')
@@ -2493,7 +2492,8 @@ def main(argv=None):
             ui.out(' verdict: OK up to %d processes; beyond that the largest piece is the floor.' % n)
     elif a.cmd == 'build':
         l, _, dt = a.boundary.partition('/')
-        if not l.isascii() or not l.isdigit() or (dt and (not dt.isascii() or not dt.isdigit())):
+        digits = lambda v: bool(v) and all(ch in '0123456789' for ch in v)      # str.isascii needs Python 3.7
+        if not digits(l) or (dt and not digits(dt)):
             ap.error('--boundary must look like 108/0 (layer/datatype, digits only); got %r' % a.boundary)
         (hbuild if a.hier else build)(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge)
     else:
