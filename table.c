@@ -1,0 +1,1266 @@
+/* table.c : OASIS layout -> queryable binary index (hierarchy kept, arrays kept unexpanded, no merge step).
+ * Plain C (C99 + pthread).
+ *
+ *   cc -O2 -o table table.c -lz -lpthread                          normal build (system zlib for inflate, fast)
+ *   cc -O2 -DNO_ZLIB -o table table.c -lpthread                    no external library at all (built-in inflate, slower)
+ *   cc -O2 -DWITH_SQLITE -o table table.c -lz -lpthread -lsqlite3  adds the export command (convert to SQLite)
+ *
+ *   table build LAYOUT.oas OUT.odb [--boundary 108/0] [--jobs N] [--top NAME]
+ *   table at    OUT.odb X Y [--um]        which cell is at this coordinate (same output as: table.py at --plain)
+ *   table dump  OUT.odb                   every cell box and every placement (arrays expanded; for checking)
+ *   table info  OUT.odb
+ *   table export OUT.odb OUT.db           convert to SQLite (same tables as table.py --hier --merge, so its "at"
+ *                                         can query it and SQL works). Arrays are expanded to one row per element here.
+ *                                         Needs -DWITH_SQLITE.
+ *
+ * How it works:
+ *   1 scan    walk the top level once and record every piece of every cell (a compressed block or an uncompressed
+ *             range). A compressed block states its length up front, so it is skipped without inflating.
+ *   2 names   CELLNAME, PROPNAME, PROPSTRING tables.
+ *   3 decode  one task per cell, multi-threaded; very large cells get their compressed blocks inflated in parallel
+ *             first. A regular repetition is stored as one record, not expanded.
+ *   4 boxes   bottom-up: the box of a cell is the union of its boundary-layer shapes and of what it places.
+ *   5 index   each cell gets its own grid index (multi-threaded), laid out straight into the output file.
+ *             There is no merge step.
+ *
+ * Box and name rules are the same as table.py --hier: only rectangles and polygons count on the boundary layer;
+ * a cell with neither boundary shapes nor placements falls back to the box of all its rectangles and polygons;
+ * the instance name is the second value of S_GDS_PROPERTY; placements with magnification other than 1 or an angle
+ * that is not a multiple of 90 are left out and only counted.
+ * Differences from the Python version: arrays are not expanded (one placement plus one array record); a cell that
+ * is named by a placement but has no content keeps its name.
+ */
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef NO_ZLIB
+#include <zlib.h>
+#endif
+#ifdef WITH_SQLITE
+#include <sqlite3.h>
+#endif
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t i64;
+
+static void die(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    fprintf(stderr, "error: "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
+    va_end(ap); exit(2);
+}
+static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("out of memory (%zu bytes)", n); return p; }
+static void *xrealloc(void *q, size_t n) { void *p = realloc(q, n ? n : 1); if (!p) die("out of memory (%zu bytes)", n); return p; }
+static void *xcalloc(size_t n, size_t m) { void *p = calloc(n ? n : 1, m ? m : 1); if (!p) die("out of memory"); return p; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+/* ---------- reading bytes ---------- */
+typedef struct { const u8 *p, *e; } R;
+static void trunc_err(void) { die("unexpected end of data while decoding"); }
+static inline u64 ru(R *r) {
+    u64 v = 0; int s = 0;
+    for (;;) {
+        if (r->p >= r->e) trunc_err();
+        u8 b = *r->p++;
+        v |= (u64)(b & 127) << s; s += 7;
+        if (b < 128) return v;
+        if (s > 63) die("integer too large");
+    }
+}
+static inline i64 rs(R *r) { u64 v = ru(r); return (v & 1) ? -(i64)(v >> 1) : (i64)(v >> 1); }
+static inline u8 rb(R *r) { if (r->p >= r->e) trunc_err(); return *r->p++; }
+static inline const u8 *rstr(R *r, u64 *n) {
+    *n = ru(r);
+    if ((u64)(r->e - r->p) < *n) trunc_err();
+    const u8 *s = r->p; r->p += *n; return s;
+}
+static double rreal(R *r) {
+    u64 t = ru(r);
+    if (t < 4) { double v = (double)ru(r); if (t >= 2) v = 1.0 / v; return (t & 1) ? -v : v; }
+    if (t < 6) { double a = (double)ru(r), b = (double)ru(r); return (t & 1) ? -a / b : a / b; }
+    if (t == 6) { float f; if (r->e - r->p < 4) trunc_err(); memcpy(&f, r->p, 4); r->p += 4; return f; }
+    if (t == 7) { double f; if (r->e - r->p < 8) trunc_err(); memcpy(&f, r->p, 8); r->p += 8; return f; }
+    die("real type %llu", (unsigned long long)t); return 0;
+}
+static const int DIRX[8] = {1, 0, -1, 0, 1, -1, -1, 1}, DIRY[8] = {0, 1, 0, -1, 1, 1, -1, -1};
+static inline void gdelta(R *r, i64 *dx, i64 *dy) {
+    u64 v = ru(r);
+    if (!(v & 1)) { int d = (v >> 1) & 7; i64 m = (i64)(v >> 4); *dx = DIRX[d] * m; *dy = DIRY[d] * m; return; }
+    i64 x = (i64)(v >> 2); if (v & 2) x = -x;
+    *dx = x; *dy = rs(r);
+}
+
+/* ---------- arrays (repetition) ---------- */
+typedef struct {
+    int kind;                 /* 0 unset, 1 regular (nx, ny, two vectors), 2 list */
+    u64 nx, ny; i64 ax, ay, bx, by;
+    i64 *xs, *ys; u64 n, cap; /* list: offset of each element from the first (including 0,0 for the first) */
+    i64 lx0, ly0, lx1, ly1;   /* range of the offsets */
+} Rep;
+static void rep_list_reserve(Rep *c, u64 n) {
+    if (n > c->cap) { c->cap = n + n / 2 + 16; c->xs = xrealloc(c->xs, c->cap * 8); c->ys = xrealloc(c->ys, c->cap * 8); }
+}
+static void rep_range(Rep *c) {
+    if (c->kind == 1) {
+        i64 x[4] = {0, (i64)(c->nx - 1) * c->ax, (i64)(c->ny - 1) * c->bx, 0}, y[4] = {0, (i64)(c->nx - 1) * c->ay, (i64)(c->ny - 1) * c->by, 0};
+        x[3] = x[1] + x[2]; y[3] = y[1] + y[2];
+        c->lx0 = c->lx1 = 0; c->ly0 = c->ly1 = 0;
+        for (int k = 1; k < 4; k++) { if (x[k] < c->lx0) c->lx0 = x[k]; if (x[k] > c->lx1) c->lx1 = x[k]; if (y[k] < c->ly0) c->ly0 = y[k]; if (y[k] > c->ly1) c->ly1 = y[k]; }
+    } else {
+        c->lx0 = c->lx1 = c->ly0 = c->ly1 = 0;
+        for (u64 k = 0; k < c->n; k++) { if (c->xs[k] < c->lx0) c->lx0 = c->xs[k]; if (c->xs[k] > c->lx1) c->lx1 = c->xs[k]; if (c->ys[k] < c->ly0) c->ly0 = c->ys[k]; if (c->ys[k] > c->ly1) c->ly1 = c->ys[k]; }
+    }
+}
+/* Read one repetition. Returns 0 = reuse the previous one (cur unchanged), 1 = new (written to cur). skip = just skip it. */
+static int rd_rep(R *r, Rep *cur, int skip) {
+    u64 t = ru(r);
+    if (t == 0) return 0;
+    Rep tmp; Rep *c = skip ? &tmp : cur;
+    if (skip) memset(&tmp, 0, sizeof tmp);
+    if (t == 1) { u64 a = ru(r), b = ru(r); i64 sx = (i64)ru(r), sy = (i64)ru(r); c->kind = 1; c->nx = a + 2; c->ny = b + 2; c->ax = sx; c->ay = 0; c->bx = 0; c->by = sy; }
+    else if (t == 2) { u64 a = ru(r); i64 sx = (i64)ru(r); c->kind = 1; c->nx = a + 2; c->ny = 1; c->ax = sx; c->ay = 0; c->bx = 0; c->by = 0; }
+    else if (t == 3) { u64 a = ru(r); i64 sy = (i64)ru(r); c->kind = 1; c->nx = 1; c->ny = a + 2; c->ax = 0; c->ay = 0; c->bx = 0; c->by = sy; }
+    else if (t >= 4 && t <= 7) {
+        u64 a = ru(r); i64 g = 1; if (t == 5 || t == 7) g = (i64)ru(r);
+        if (!skip) { rep_list_reserve(c, a + 2); c->kind = 2; c->n = a + 2; c->xs[0] = c->ys[0] = 0; }
+        i64 acc = 0;
+        for (u64 k = 0; k <= a; k++) { acc += (i64)ru(r) * g; if (!skip) { if (t < 6) { c->xs[k + 1] = acc; c->ys[k + 1] = 0; } else { c->xs[k + 1] = 0; c->ys[k + 1] = acc; } } }
+    }
+    else if (t == 8) { u64 a = ru(r), b = ru(r); i64 nx, ny, mx, my; gdelta(r, &nx, &ny); gdelta(r, &mx, &my); c->kind = 1; c->nx = a + 2; c->ny = b + 2; c->ax = nx; c->ay = ny; c->bx = mx; c->by = my; }
+    else if (t == 9) { u64 a = ru(r); i64 nx, ny; gdelta(r, &nx, &ny); c->kind = 1; c->nx = a + 2; c->ny = 1; c->ax = nx; c->ay = ny; c->bx = 0; c->by = 0; }
+    else if (t == 10 || t == 11) {
+        u64 a = ru(r); i64 g = 1; if (t == 11) g = (i64)ru(r);
+        if (!skip) { rep_list_reserve(c, a + 2); c->kind = 2; c->n = a + 2; c->xs[0] = c->ys[0] = 0; }
+        i64 ax = 0, ay = 0;
+        for (u64 k = 0; k <= a; k++) { i64 dx, dy; gdelta(r, &dx, &dy); ax += dx * g; ay += dy * g; if (!skip) { c->xs[k + 1] = ax; c->ys[k + 1] = ay; } }
+    }
+    else die("repetition type %llu", (unsigned long long)t);
+    if (!skip) rep_range(c);
+    return 1;
+}
+/* bounding box of a point list (relative to its first point) */
+static void rd_plist(R *r, i64 *b) {
+    u64 t = ru(r), n = ru(r);
+    i64 x = 0, y = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    if (t < 2) {
+        int horiz = (t == 0);
+        for (u64 k = 0; k < n; k++) { i64 v = rs(r); if (horiz) x += v; else y += v; horiz = !horiz; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    } else if (t < 4) {
+        for (u64 k = 0; k < n; k++) {
+            u64 v = ru(r); int d; i64 m;
+            if (t == 2) { d = v & 3; m = (i64)(v >> 2); } else { d = v & 7; m = (i64)(v >> 3); }
+            x += DIRX[d] * m; y += DIRY[d] * m;
+            if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        }
+    } else if (t < 6) {
+        i64 ddx = 0, ddy = 0;
+        for (u64 k = 0; k < n; k++) {
+            i64 dx, dy; gdelta(r, &dx, &dy);
+            if (t == 5) { ddx += dx; ddy += dy; dx = ddx; dy = ddy; }
+            x += dx; y += dy;
+            if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        }
+    } else die("point list type %llu", (unsigned long long)t);
+    b[0] = x0; b[1] = y0; b[2] = x1; b[3] = y1;
+}
+
+/* ---------- properties ---------- */
+typedef struct { int kind; u64 ref; const u8 *s; u64 n; i64 iv; double rv; } PVal;   /* kind: 0 none, 1 PROPSTRING reference, 2 string, 3 integer, 4 real */
+/* Read a PROPERTY record (id 28). name_kind: 0 reuse, 1 reference number, 2 string. has_vals = 0 means reuse the last value list. v2 = second value. */
+static void rd_prop(R *r, int *name_kind, u64 *name_ref, const u8 **name_s, u64 *name_n, int *has_vals, PVal *v2) {
+    u8 info = rb(r);
+    *name_kind = 0;
+    if (info & 4) {
+        if (info & 2) { *name_kind = 1; *name_ref = ru(r); }
+        else { *name_kind = 2; *name_s = rstr(r, name_n); }
+    }
+    *has_vals = 0;
+    if (!(info & 8)) {
+        u64 n = info >> 4; if (n == 15) n = ru(r);
+        *has_vals = 1; v2->kind = 0;
+        for (u64 k = 0; k < n; k++) {
+            u8 t = rb(r); PVal v; memset(&v, 0, sizeof v);
+            if (t <= 7) { r->p--; v.kind = 4; v.rv = rreal(r); }
+            else if (t == 8) { v.kind = 3; v.iv = (i64)ru(r); }
+            else if (t == 9) { v.kind = 3; v.iv = rs(r); }
+            else if (t <= 12) { v.kind = 2; v.s = rstr(r, &v.n); }
+            else if (t <= 15) { v.kind = 1; v.ref = ru(r); }
+            else die("property value type %d", t);
+            if (k == 1) *v2 = v;
+        }
+    }
+}
+
+/* ---------- inflate ---------- */
+#ifndef NO_ZLIB
+/* Returns the number of bytes produced; outcap may be smaller than the real length (used to peek at the first bytes). */
+static u64 inflate_raw(const u8 *in, u64 inlen, u8 *out, u64 outcap, int partial) {
+    z_stream z; memset(&z, 0, sizeof z);
+    if (inflateInit2(&z, -15) != Z_OK) die("inflateInit2 failed");
+    u64 ip = 0, op = 0; int rc = Z_OK;
+    while (rc != Z_STREAM_END && op < outcap) {
+        u64 ci = inlen - ip, co = outcap - op;
+        if (ci > (1u << 30)) ci = 1u << 30;
+        if (co > (1u << 30)) co = 1u << 30;
+        z.next_in = (Bytef *)(in + ip); z.avail_in = (uInt)ci; z.next_out = out + op; z.avail_out = (uInt)co;
+        rc = inflate(&z, Z_NO_FLUSH);
+        ip += ci - z.avail_in; op += co - z.avail_out;
+        if (rc != Z_OK && rc != Z_STREAM_END) { if (partial && rc == Z_BUF_ERROR) break; die("compressed block is damaged (zlib %d)", rc); }
+        if (ci == z.avail_in && co == z.avail_out) break;
+    }
+    inflateEnd(&z);
+    if (!partial && rc != Z_STREAM_END) die("compressed block is shorter than declared");
+    return op;
+}
+#else
+/* Built-in deflate decoder (bit-by-bit Huffman decoding: simple but slow). */
+typedef struct { const u8 *in; u64 inlen, ip; u32 bitbuf; int bitcnt; u8 *out; u64 outcap, op; int stop; } Inf;
+typedef struct { short count[16], symbol[288]; } Huf;
+static int inf_bits(Inf *s, int need) {
+    u32 v = s->bitbuf;
+    while (s->bitcnt < need) { if (s->ip >= s->inlen) die("compressed block is truncated"); v |= (u32)s->in[s->ip++] << s->bitcnt; s->bitcnt += 8; }
+    s->bitbuf = v >> need; s->bitcnt -= need;
+    return (int)(v & ((1u << need) - 1));
+}
+static int inf_decode(Inf *s, const Huf *h) {
+    int code = 0, first = 0, index = 0;
+    for (int len = 1; len <= 15; len++) {
+        code |= inf_bits(s, 1);
+        int count = h->count[len];
+        if (code - count < first) return h->symbol[index + (code - first)];
+        index += count; first += count; first <<= 1; code <<= 1;
+    }
+    die("compressed block is damaged (bad code)"); return -1;
+}
+static void inf_construct(Huf *h, const short *length, int n) {
+    short offs[16];
+    for (int len = 0; len <= 15; len++) h->count[len] = 0;
+    for (int sym = 0; sym < n; sym++) h->count[length[sym]]++;
+    offs[1] = 0;
+    for (int len = 1; len < 15; len++) offs[len + 1] = offs[len] + h->count[len];
+    for (int sym = 0; sym < n; sym++) if (length[sym] != 0) h->symbol[offs[length[sym]]++] = (short)sym;
+}
+static void inf_codes(Inf *s, const Huf *lencode, const Huf *distcode) {
+    static const short lens[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static const short lext[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static const short dists[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+    static const short dext[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+    for (;;) {
+        int sym = inf_decode(s, lencode);
+        if (sym < 256) { if (s->op >= s->outcap) { s->stop = 1; return; } s->out[s->op++] = (u8)sym; }
+        else if (sym == 256) return;
+        else {
+            sym -= 257; if (sym >= 29) die("compressed block is damaged (length)");
+            int len = lens[sym] + inf_bits(s, lext[sym]);
+            sym = inf_decode(s, distcode); if (sym >= 30) die("compressed block is damaged (distance)");
+            u64 dist = (u64)dists[sym] + (u64)inf_bits(s, dext[sym]);
+            if (dist > s->op) die("compressed block is damaged (distance too far)");
+            while (len--) { if (s->op >= s->outcap) { s->stop = 1; return; } s->out[s->op] = s->out[s->op - dist]; s->op++; }
+        }
+    }
+}
+static u64 inflate_raw(const u8 *in, u64 inlen, u8 *out, u64 outcap, int partial) {
+    static const short order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    Inf s; memset(&s, 0, sizeof s); s.in = in; s.inlen = inlen; s.out = out; s.outcap = outcap;
+    int last;
+    do {
+        last = inf_bits(&s, 1);
+        int type = inf_bits(&s, 2);
+        if (type == 0) {
+            s.bitbuf = 0; s.bitcnt = 0;
+            if (s.ip + 4 > s.inlen) die("compressed block is truncated");
+            u32 len = s.in[s.ip] | (s.in[s.ip + 1] << 8); s.ip += 4;
+            if (s.ip + len > s.inlen) die("compressed block is truncated");
+            for (u32 k = 0; k < len; k++) { if (s.op >= s.outcap) { s.stop = 1; break; } s.out[s.op++] = s.in[s.ip++]; }
+        } else if (type == 1 || type == 2) {
+            Huf lc, dc; short lengths[320];
+            if (type == 1) {
+                int sym = 0;
+                for (; sym < 144; sym++) lengths[sym] = 8;
+                for (; sym < 256; sym++) lengths[sym] = 9;
+                for (; sym < 280; sym++) lengths[sym] = 7;
+                for (; sym < 288; sym++) lengths[sym] = 8;
+                inf_construct(&lc, lengths, 288);
+                for (sym = 0; sym < 30; sym++) lengths[sym] = 5;
+                inf_construct(&dc, lengths, 30);
+            } else {
+                int nlen = inf_bits(&s, 5) + 257, ndist = inf_bits(&s, 5) + 1, ncode = inf_bits(&s, 4) + 4, idx;
+                if (nlen > 286 || ndist > 30) die("compressed block is damaged (counts)");
+                for (idx = 0; idx < ncode; idx++) lengths[order[idx]] = (short)inf_bits(&s, 3);
+                for (; idx < 19; idx++) lengths[order[idx]] = 0;
+                inf_construct(&lc, lengths, 19);
+                idx = 0;
+                while (idx < nlen + ndist) {
+                    int sym = inf_decode(&s, &lc);
+                    if (sym < 16) lengths[idx++] = (short)sym;
+                    else {
+                        int len = 0, rpt;
+                        if (sym == 16) { if (idx == 0) die("compressed block is damaged (repeat)"); len = lengths[idx - 1]; rpt = 3 + inf_bits(&s, 2); }
+                        else if (sym == 17) rpt = 3 + inf_bits(&s, 3);
+                        else rpt = 11 + inf_bits(&s, 7);
+                        if (idx + rpt > nlen + ndist) die("compressed block is damaged (too many lengths)");
+                        while (rpt--) lengths[idx++] = (short)len;
+                    }
+                }
+                inf_construct(&lc, lengths, nlen);
+                inf_construct(&dc, lengths + nlen, ndist);
+            }
+            inf_codes(&s, &lc, &dc);
+        } else die("compressed block is damaged (block type)");
+        if (s.stop) break;
+    } while (!last);
+    if (!partial && s.stop && s.op < outcap) die("compressed block is damaged");
+    return s.op;
+}
+#endif
+
+/* ---------- parallel loop ---------- */
+typedef void (*TaskFn)(void *ctx, u64 i, int tid);
+typedef struct { TaskFn fn; void *ctx; u64 n; u64 next; pthread_mutex_t mu; int tid; } Par;
+typedef struct { Par *p; int tid; } ParArg;
+static void *par_worker(void *a) {
+    ParArg *pa = a; Par *p = pa->p;
+    for (;;) {
+        pthread_mutex_lock(&p->mu); u64 i = p->next++; pthread_mutex_unlock(&p->mu);
+        if (i >= p->n) break;
+        p->fn(p->ctx, i, pa->tid);
+    }
+    return NULL;
+}
+static int g_jobs = 1;
+static void par_for(u64 n, TaskFn fn, void *ctx) {
+    if (n == 0) return;
+    int nt = g_jobs; if ((u64)nt > n) nt = (int)n;
+    Par p; p.fn = fn; p.ctx = ctx; p.n = n; p.next = 0; pthread_mutex_init(&p.mu, NULL);
+    if (nt <= 1) { ParArg a = {&p, 0}; par_worker(&a); return; }
+    pthread_t *th = xmalloc(sizeof(pthread_t) * nt); ParArg *args = xmalloc(sizeof(ParArg) * nt);
+    for (int t = 0; t < nt; t++) { args[t].p = &p; args[t].tid = t; if (pthread_create(&th[t], NULL, par_worker, &args[t])) die("cannot start thread"); }
+    for (int t = 0; t < nt; t++) pthread_join(th[t], NULL);
+    free(th); free(args); pthread_mutex_destroy(&p.mu);
+}
+
+/* ---------- data ---------- */
+#define NOCELL 0xFFFFFFFFu
+typedef struct { u32 child; u8 ori; u8 pad[3]; u32 name; u32 rep; i64 x, y; } Place;   /* 32 bytes. rep, name: 0 = none, otherwise index + 1 */
+typedef struct { u64 nx, ny; i64 ax, ay, bx, by; } RepRec;                              /* 48 bytes */
+typedef struct { int kind; u64 off, clen, ulen; } Seg;                                  /* kind 0 uncompressed, 1 compressed block */
+typedef struct { int kind; u64 ref; char *s; u64 n; } NameVal;                          /* instance name: 1 PROPSTRING reference, 2 string */
+typedef struct {
+    int key_kind; u64 key_ref; char *name;     /* CELL record: 1 by reference number, 2 by name. name = the final name */
+    Seg *segs; u32 nseg; u64 usize; int ghost;
+    u8 *buf; u64 buflen; int owns;             /* inflated content */
+    Place *pl; u64 npl, cpl;
+    RepRec *reps; u32 nrep, crep;
+    NameVal *nv; u32 nnv, cnv;
+    char **strs; u32 *strlen_; u32 nstr, cstr; /* child cells referenced by name */
+    u8 *ckind;                                 /* per placement: child is a reference number (0) or an index into strs (1) */
+    int has_bb, has_ab; i64 bb[4], ab[4];
+    u64 skipped, nflat;
+    i64 ext[4]; int src;
+    /* index */
+    i64 gx0, gy0, tile; u32 gnx, gny; u64 *goff; u32 *gent; u64 ngent; u32 *big; u64 nbig;
+    int state;
+} Cell;
+typedef struct { const u8 *s; u64 n; } Str;
+typedef struct {
+    const u8 *d; u64 n; double unit;
+    Cell *cells; u32 ncell, ccell;
+    Seg *tabs; u32 ntab, ctab;
+    Str *cellname; u64 ncellname;      /* reference number -> name */
+    Str *propstr; u64 npropstr;
+    u8 *prop_target; u64 nprop_target;  /* is this PROPNAME reference S_GDS_PROPERTY */
+    int layer, dtype;
+    u32 *byref; u64 nbyref;             /* CELLNAME reference number -> cell index */
+    u32 *hash; u64 hmask;               /* name -> cell index */
+    u8 **keep; u32 nkeep, ckeep;        /* inflated name-table buffers; strings point into them, so they must stay alive */
+    pthread_mutex_t mu;
+} Ctx;
+
+/* Skip one record (an uncompressed top-level record, or a record inside a cell that we do not need). */
+static void skip_record(R *r, u8 rid) {
+    u64 n;
+    switch (rid) {
+    case 0: case 15: case 16: break;
+    case 3: case 5: case 7: case 9: rstr(r, &n); break;
+    case 4: case 6: case 8: case 10: rstr(r, &n); ru(r); break;
+    case 11: case 12:
+        rstr(r, &n);
+        for (int k = 0; k < 2; k++) { u64 t = ru(r); if (t >= 1 && t <= 3) ru(r); else if (t == 4) { ru(r); ru(r); } }
+        break;
+    case 13: ru(r); break;
+    case 14: rstr(r, &n); break;
+    case 30: ru(r); rstr(r, &n); break;
+    case 31: ru(r); rstr(r, &n); ru(r); break;
+    case 28: { int nk, hv; u64 nr, nn; const u8 *ns; PVal v; rd_prop(r, &nk, &nr, &ns, &nn, &hv, &v); break; }
+    case 29: break;
+    case 17: case 18: {
+        u8 info = rb(r);
+        if (info & 128) { if (info & 64) ru(r); else rstr(r, &n); }
+        if (rid == 18) { if (info & 4) rreal(r); if (info & 2) rreal(r); }
+        if (info & 32) ru(r);
+        if (info & 16) ru(r);
+        if (info & 8) rd_rep(r, NULL, 1);
+        break; }
+    case 19: {
+        u8 info = rb(r);
+        if (info & 64) { if (info & 32) ru(r); else rstr(r, &n); }
+        if (info & 1) ru(r); if (info & 2) ru(r); if (info & 16) ru(r); if (info & 8) ru(r);
+        if (info & 4) rd_rep(r, NULL, 1);
+        break; }
+    case 20: {
+        u8 info = rb(r);
+        if (info & 1) ru(r); if (info & 2) ru(r); if (info & 64) ru(r); if ((info & 32) && !(info & 128)) ru(r);
+        if (info & 16) ru(r); if (info & 8) ru(r);
+        if (info & 4) rd_rep(r, NULL, 1);
+        break; }
+    case 21: {
+        u8 info = rb(r); i64 b[4];
+        if (info & 1) ru(r); if (info & 2) ru(r); if (info & 32) rd_plist(r, b);
+        if (info & 16) ru(r); if (info & 8) ru(r);
+        if (info & 4) rd_rep(r, NULL, 1);
+        break; }
+    case 22: {
+        u8 info = rb(r); i64 b[4];
+        if (info & 1) ru(r); if (info & 2) ru(r); if (info & 64) ru(r);
+        if (info & 128) { u8 e = rb(r); if ((e & 12) == 12) ru(r); if ((e & 3) == 3) ru(r); }
+        if (info & 32) rd_plist(r, b);
+        if (info & 16) ru(r); if (info & 8) ru(r);
+        if (info & 4) rd_rep(r, NULL, 1);
+        break; }
+    case 23: case 24: case 25: case 26: case 27: {
+        u8 info = rb(r);
+        if (info & 1) ru(r); if (info & 2) ru(r);
+        if (rid == 27) { if (info & 32) ru(r); }
+        else {
+            if (rid == 26 && (info & 128)) ru(r);
+            if (info & 64) ru(r); if (info & 32) ru(r);
+            if (rid == 23) { ru(r); ru(r); } else if (rid != 26) ru(r);
+        }
+        if (info & 16) ru(r); if (info & 8) ru(r);
+        if (info & 4) rd_rep(r, NULL, 1);
+        break; }
+    case 32: ru(r); rstr(r, &n); break;
+    case 33: {
+        u8 info = rb(r); ru(r);
+        if (info & 1) ru(r); if (info & 2) ru(r);
+        rstr(r, &n);
+        if (info & 16) ru(r); if (info & 8) ru(r);
+        if (info & 4) rd_rep(r, NULL, 1);
+        break; }
+    default: die("unknown record %d", rid);
+    }
+}
+static int is_table_rid(u8 rid) { return (rid >= 3 && rid <= 12) || rid == 30 || rid == 31; }
+
+/* ---------- 1 scan ---------- */
+static Cell *new_cell(Ctx *c) {
+    if (c->ncell == c->ccell) { c->ccell = c->ccell ? c->ccell * 2 : 1024; c->cells = xrealloc(c->cells, sizeof(Cell) * c->ccell); }
+    Cell *x = &c->cells[c->ncell++]; memset(x, 0, sizeof *x); return x;
+}
+static void add_seg(Seg **v, u32 *n, int kind, u64 off, u64 clen, u64 ulen) {
+    if ((*n & (*n + 1)) == 0) *v = xrealloc(*v, sizeof(Seg) * ((size_t)(*n + 1) * 2));
+    Seg s = {kind, off, clen, ulen}; (*v)[(*n)++] = s;
+}
+static void scan_top(Ctx *c) {
+    R r = {c->d, c->d + c->n};
+    if (c->n < 14 || memcmp(c->d, "%SEMI-OASIS\r\n", 13)) die("not an OASIS file");
+    r.p += 13;
+    if (rb(&r) != 1) die("START record expected");
+    u64 n; rstr(&r, &n);
+    c->unit = rreal(&r);
+    if (ru(&r) == 0) for (int k = 0; k < 12; k++) ru(&r);
+    long cur = -1; u64 run = 0; int inrun = 0; long runowner = -2;
+#define FLUSH(endp) do { if (inrun && (u64)(endp) > run) { if (runowner < 0) add_seg(&c->tabs, &c->ntab, 0, run, (u64)(endp) - run, (u64)(endp) - run); \
+        else { Cell *q = &c->cells[runowner]; add_seg(&q->segs, &q->nseg, 0, run, (u64)(endp) - run, (u64)(endp) - run); q->usize += (u64)(endp) - run; } } inrun = 0; } while (0)
+    while (r.p < r.e) {
+        u64 s = (u64)(r.p - c->d);
+        u8 rid = rb(&r);
+        if (rid == 34) {
+            FLUSH(s);
+            u64 ct = ru(&r), un = ru(&r), cn = ru(&r);
+            if (ct != 0) die("CBLOCK compression type %llu not supported", (unsigned long long)ct);
+            if ((u64)(r.e - r.p) < cn) trunc_err();
+            long owner = cur;
+            if (cur >= 0) {
+                u8 first; u64 take = cn < 4096 ? cn : 4096;
+                if (inflate_raw(r.p, take, &first, 1, 1) == 1 && is_table_rid(first)) owner = cur = -1;
+            }
+            u64 off = (u64)(r.p - c->d);
+            if (owner < 0) add_seg(&c->tabs, &c->ntab, 1, off, cn, un);
+            else { Cell *q = &c->cells[owner]; add_seg(&q->segs, &q->nseg, 1, off, cn, un); q->usize += un; }
+            r.p += cn;
+        } else if (rid == 13 || rid == 14) {
+            FLUSH(s);
+            Cell *q = new_cell(c);
+            if (rid == 13) { q->key_kind = 1; q->key_ref = ru(&r); }
+            else { u64 ln; const u8 *nm = rstr(&r, &ln); q->key_kind = 2; q->name = xmalloc(ln + 1); memcpy(q->name, nm, ln); q->name[ln] = 0; }
+            cur = (long)c->ncell - 1;
+        } else if (rid == 2) { FLUSH(s); break; }
+        else if (rid == 1) die("unexpected START record");
+        else {
+            if (is_table_rid(rid) && cur >= 0) { FLUSH(s); cur = -1; }
+            if (!inrun || runowner != cur) { FLUSH(s); inrun = 1; run = s; runowner = cur; }
+            skip_record(&r, rid);
+        }
+    }
+#undef FLUSH
+}
+
+/* ---------- 2 name tables ---------- */
+static void grow_str(Str **v, u64 *n, u64 need) {
+    if (need > *n) { u64 old = *n, nn = need + need / 2 + 64; *v = xrealloc(*v, sizeof(Str) * nn); memset(*v + old, 0, sizeof(Str) * (nn - old)); *n = nn; }
+}
+static void read_tables(Ctx *c) {
+    u64 nx_cell = 0, nx_prop = 0, nx_pstr = 0, hi_cell = 0, hi_pstr = 0;
+    u64 cap_cell = 0, cap_pstr = 0, cap_pn = 0;
+    for (u32 t = 0; t < c->ntab; t++) {
+        Seg *sg = &c->tabs[t]; const u8 *b; u64 bn;
+        if (sg->kind == 1) {
+            u8 *buf = xmalloc(sg->ulen);
+            bn = inflate_raw(c->d + sg->off, sg->clen, buf, sg->ulen, 0); b = buf;
+            if (c->nkeep == c->ckeep) { c->ckeep = c->ckeep ? c->ckeep * 2 : 16; c->keep = xrealloc(c->keep, sizeof(u8 *) * c->ckeep); }
+            c->keep[c->nkeep++] = buf;
+        } else { b = c->d + sg->off; bn = sg->clen; }
+        R r = {b, b + bn};
+        while (r.p < r.e) {
+            u8 rid = rb(&r); u64 ln; const u8 *s;
+            if (rid == 3 || rid == 4) {
+                s = rstr(&r, &ln); u64 ref = (rid == 4) ? ru(&r) : nx_cell++;
+                grow_str(&c->cellname, &cap_cell, ref + 1); c->cellname[ref].s = s; c->cellname[ref].n = ln; if (ref + 1 > hi_cell) hi_cell = ref + 1;
+            } else if (rid == 7 || rid == 8) {
+                s = rstr(&r, &ln); u64 ref = (rid == 8) ? ru(&r) : nx_prop++;
+                if (ref + 1 > cap_pn) { u64 nn = ref + ref / 2 + 64; c->prop_target = xrealloc(c->prop_target, nn); memset(c->prop_target + cap_pn, 0, nn - cap_pn); cap_pn = nn; }
+                c->prop_target[ref] = (ln == 14 && !memcmp(s, "S_GDS_PROPERTY", 14));
+                if (ref + 1 > c->nprop_target) c->nprop_target = ref + 1;
+            } else if (rid == 9 || rid == 10) {
+                s = rstr(&r, &ln); u64 ref = (rid == 10) ? ru(&r) : nx_pstr++;
+                grow_str(&c->propstr, &cap_pstr, ref + 1); c->propstr[ref].s = s; c->propstr[ref].n = ln; if (ref + 1 > hi_pstr) hi_pstr = ref + 1;
+            } else skip_record(&r, rid);
+        }
+    }
+    c->ncellname = hi_cell; c->npropstr = hi_pstr;
+}
+
+/* ---------- 3 decode ---------- */
+static void cell_reserve_pl(Cell *q, u64 need) {
+    if (q->npl + need > q->cpl) {
+        u64 nc = q->cpl ? q->cpl * 2 : 64; while (nc < q->npl + need) nc *= 2;
+        q->pl = xrealloc(q->pl, sizeof(Place) * nc); q->ckind = xrealloc(q->ckind, nc); q->cpl = nc;
+    }
+}
+static u32 cell_str(Cell *q, const u8 *s, u64 n) {
+    for (u32 k = q->nstr; k-- > 0;) if (q->strlen_[k] == n && !memcmp(q->strs[k], s, n)) return k;
+    if (q->nstr == q->cstr) { q->cstr = q->cstr ? q->cstr * 2 : 8; q->strs = xrealloc(q->strs, sizeof(char *) * q->cstr); q->strlen_ = xrealloc(q->strlen_, sizeof(u32) * q->cstr); }
+    q->strs[q->nstr] = xmalloc(n + 1); memcpy(q->strs[q->nstr], s, n); q->strs[q->nstr][n] = 0; q->strlen_[q->nstr] = (u32)n;
+    return q->nstr++;
+}
+static inline void box_add(int *has, i64 *b, i64 x0, i64 y0, i64 x1, i64 y1) {
+    if (!*has) { b[0] = x0; b[1] = y0; b[2] = x1; b[3] = y1; *has = 1; }
+    else { if (x0 < b[0]) b[0] = x0; if (y0 < b[1]) b[1] = y0; if (x1 > b[2]) b[2] = x1; if (y1 > b[3]) b[3] = y1; }
+}
+static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
+    R r = {buf, buf + n};
+    int cell_kind = -1; u64 cell_ref = 0; u32 cell_str_i = 0;   /* cell of the current placement: -1 unset, 0 reference number, 1 string */
+    i64 px = 0, py = 0; int rel = 0;
+    Rep cur; memset(&cur, 0, sizeof cur);
+    int pname_target = 1;                 /* before any property name is seen, treat it as matching (same as the Python version) */
+    PVal pval; memset(&pval, 0, sizeof pval); int pval_set = 0;
+    u64 last_a = 0, last_b = 0; int have_last = 0;
+    u64 gl = (u64)-1, gd = (u64)-1; i64 gx = 0, gy = 0, gw = 0, gh = 0, tx = 0, ty = 0; i64 gpl[4] = {0, 0, 0, 0}; int have_gpl = 0;
+    u64 L = (u64)c->layer, Dt = (u64)c->dtype;
+    while (r.p < r.e) {
+        u8 rid = rb(&r);
+        if (rid == 17 || rid == 18) {
+            u8 info = rb(&r); u64 ln;
+            if (info & 128) {
+                if (info & 64) { cell_kind = 0; cell_ref = ru(&r); }
+                else { const u8 *s = rstr(&r, &ln); cell_kind = 1; cell_str_i = cell_str(q, s, ln); }
+            }
+            int ok = 1; u8 ori;
+            if (rid == 17) ori = (u8)(((info >> 1) & 3) | ((info & 1) << 2));
+            else {
+                double mag = 1.0, ang = 0.0;
+                if (info & 4) mag = rreal(&r);
+                if (info & 2) ang = rreal(&r);
+                double qv = ang / 90.0; i64 qi = (i64)qv;
+                ok = (mag == 1.0 && qv == (double)qi);
+                ori = (u8)((((qi % 4) + 4) % 4) | ((info & 1) << 2));
+            }
+            if (info & 32) { i64 v = rs(&r); if (rel) px += v; else px = v; }
+            if (info & 16) { i64 v = rs(&r); if (rel) py += v; else py = v; }
+            u64 a = q->npl;
+            u32 child = (cell_kind == 1) ? cell_str_i : (u32)cell_ref; u8 ck = (u8)(cell_kind == 1);
+            if (cell_kind == 0 && cell_ref >= NOCELL) die("cell reference number too large");
+            if (cell_kind < 0) { child = NOCELL; ck = 2; }
+            if (info & 8) {
+                rd_rep(&r, &cur, 0);
+                if (cur.kind == 0) { cur.kind = 1; cur.nx = cur.ny = 1; cur.ax = cur.ay = cur.bx = cur.by = 0; rep_range(&cur); }
+                if (ok) {
+                    if (cur.kind == 1) {
+                        cell_reserve_pl(q, 1);
+                        Place *p = &q->pl[q->npl]; memset(p, 0, sizeof *p); p->child = child; p->ori = ori; p->x = px; p->y = py;
+                        if (cur.nx * cur.ny > 1) {
+                            if (q->nrep == q->crep) { q->crep = q->crep ? q->crep * 2 : 8; q->reps = xrealloc(q->reps, sizeof(RepRec) * q->crep); }
+                            RepRec rr = {cur.nx, cur.ny, cur.ax, cur.ay, cur.bx, cur.by}; q->reps[q->nrep++] = rr; p->rep = q->nrep;
+                        }
+                        q->ckind[q->npl++] = ck; q->nflat += cur.nx * cur.ny;
+                    } else {
+                        cell_reserve_pl(q, cur.n);
+                        for (u64 k = 0; k < cur.n; k++) { Place *p = &q->pl[q->npl]; memset(p, 0, sizeof *p); p->child = child; p->ori = ori; p->x = px + cur.xs[k]; p->y = py + cur.ys[k]; q->ckind[q->npl++] = ck; }
+                        q->nflat += cur.n;
+                    }
+                }
+            } else if (ok) {
+                cell_reserve_pl(q, 1);
+                Place *p = &q->pl[q->npl]; memset(p, 0, sizeof *p); p->child = child; p->ori = ori; p->x = px; p->y = py; q->ckind[q->npl++] = ck; q->nflat++;
+            }
+            if (!ok) q->skipped++;
+            last_a = a; last_b = q->npl; have_last = 1;
+            continue;
+        }
+        if (rid == 28 || rid == 29) {
+            if (rid == 28) {
+                int nk, hv; u64 nr = 0, nn = 0; const u8 *ns = NULL; PVal v2; memset(&v2, 0, sizeof v2);
+                rd_prop(&r, &nk, &nr, &ns, &nn, &hv, &v2);
+                if (nk == 1) pname_target = (nr < c->nprop_target && c->prop_target[nr]);
+                else if (nk == 2) pname_target = (nn == 14 && !memcmp(ns, "S_GDS_PROPERTY", 14));
+                if (hv) { pval = v2; pval_set = 1; }
+            }
+            if (have_last && last_b > last_a && pname_target && pval_set && pval.kind) {
+                if (q->nnv == q->cnv) { q->cnv = q->cnv ? q->cnv * 2 : 64; q->nv = xrealloc(q->nv, sizeof(NameVal) * q->cnv); }
+                NameVal *nv = &q->nv[q->nnv]; memset(nv, 0, sizeof *nv);
+                if (pval.kind == 1) { nv->kind = 1; nv->ref = pval.ref; }
+                else {
+                    char tmp[64]; const char *s; u64 ln;
+                    if (pval.kind == 2) { s = (const char *)pval.s; ln = pval.n; }
+                    else if (pval.kind == 3) { ln = (u64)snprintf(tmp, sizeof tmp, "%lld", (long long)pval.iv); s = tmp; }
+                    else { ln = (u64)snprintf(tmp, sizeof tmp, "%.17g", pval.rv); s = tmp; }
+                    nv->kind = 2; nv->s = xmalloc(ln + 1); memcpy(nv->s, s, ln); nv->s[ln] = 0; nv->n = ln;
+                }
+                q->nnv++;
+                for (u64 k = last_a; k < last_b; k++) q->pl[k].name = q->nnv;
+            }
+            continue;
+        }
+        have_last = 0;
+        if (rid == 20) {
+            u8 info = rb(&r);
+            if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
+            if (info & 64) gw = (i64)ru(&r);
+            if (info & 128) gh = gw; else if (info & 32) gh = (i64)ru(&r);
+            if (info & 16) { i64 v = rs(&r); gx = rel ? gx + v : v; }
+            if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
+            int hasrep = 0;
+            if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
+            box_add(&q->has_ab, q->ab, gx, gy, gx + gw, gy + gh);
+            if (gl == L && gd == Dt) {
+                if (hasrep) box_add(&q->has_bb, q->bb, gx + cur.lx0, gy + cur.ly0, gx + cur.lx1 + gw, gy + cur.ly1 + gh);
+                else box_add(&q->has_bb, q->bb, gx, gy, gx + gw, gy + gh);
+            }
+        } else if (rid == 21) {
+            u8 info = rb(&r);
+            if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
+            if (info & 32) { rd_plist(&r, gpl); have_gpl = 1; }
+            if (info & 16) { i64 v = rs(&r); gx = rel ? gx + v : v; }
+            if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
+            int hasrep = 0;
+            if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
+            if (have_gpl) {
+                box_add(&q->has_ab, q->ab, gx + gpl[0], gy + gpl[1], gx + gpl[2], gy + gpl[3]);
+                if (gl == L && gd == Dt) {
+                    if (hasrep) box_add(&q->has_bb, q->bb, gx + cur.lx0 + gpl[0], gy + cur.ly0 + gpl[1], gx + cur.lx1 + gpl[2], gy + cur.ly1 + gpl[3]);
+                    else box_add(&q->has_bb, q->bb, gx + gpl[0], gy + gpl[1], gx + gpl[2], gy + gpl[3]);
+                }
+            }
+        } else if (rid == 22) {
+            u8 info = rb(&r); i64 b[4];
+            if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
+            if (info & 64) ru(&r);
+            if (info & 128) { u8 e = rb(&r); if ((e & 12) == 12) ru(&r); if ((e & 3) == 3) ru(&r); }
+            if (info & 32) rd_plist(&r, b);
+            if (info & 16) { i64 v = rs(&r); gx = rel ? gx + v : v; }
+            if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
+            if (info & 4) rd_rep(&r, &cur, 0);
+        } else if (rid >= 23 && rid <= 27) {
+            u8 info = rb(&r);
+            if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
+            if (rid == 27) { if (info & 32) ru(&r); }
+            else {
+                if (rid == 26 && (info & 128)) ru(&r);
+                if (info & 64) gw = (i64)ru(&r);
+                if (info & 32) gh = (i64)ru(&r);
+                if (rid == 23) { ru(&r); ru(&r); } else if (rid != 26) ru(&r);
+            }
+            if (info & 16) { i64 v = rs(&r); gx = rel ? gx + v : v; }
+            if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
+            if (info & 4) rd_rep(&r, &cur, 0);
+        } else if (rid == 19) {
+            u8 info = rb(&r); u64 ln;
+            if (info & 64) { if (info & 32) ru(&r); else rstr(&r, &ln); }
+            if (info & 1) ru(&r); if (info & 2) ru(&r);
+            if (info & 16) { i64 v = rs(&r); tx = rel ? tx + v : v; }
+            if (info & 8) { i64 v = rs(&r); ty = rel ? ty + v : v; }
+            if (info & 4) rd_rep(&r, &cur, 0);
+        } else if (rid == 15) rel = 0;
+        else if (rid == 16) rel = 1;
+        else if (rid == 0) { }
+        else if (rid == 32) { u64 ln; ru(&r); rstr(&r, &ln); }
+        else if (rid == 33) {
+            u8 info = rb(&r); u64 ln; ru(&r);
+            if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
+            rstr(&r, &ln);
+            if (info & 16) { i64 v = rs(&r); gx = rel ? gx + v : v; }
+            if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
+            if (info & 4) rd_rep(&r, &cur, 0);
+        } else die("record %d inside cell content", rid);
+    }
+    (void)tx; (void)ty;
+    free(cur.xs); free(cur.ys);
+}
+#define BIG_CELL (32u << 20)
+typedef struct { Ctx *c; u32 *order; struct { u32 cell, seg; } *blk; } Work;
+static u64 seg_out_off(Cell *q, u32 si) { u64 o = 0; for (u32 k = 0; k < si; k++) o += q->segs[k].ulen; return o; }
+static void task_inflate(void *vp, u64 i, int tid) {
+    (void)tid; Work *w = vp; Cell *q = &w->c->cells[w->blk[i].cell]; Seg *s = &q->segs[w->blk[i].seg];
+    u8 *dst = q->buf + seg_out_off(q, w->blk[i].seg);
+    if (s->kind == 1) { if (inflate_raw(w->c->d + s->off, s->clen, dst, s->ulen, 0) != s->ulen) die("compressed block has the wrong length"); }
+    else memcpy(dst, w->c->d + s->off, s->ulen);
+}
+static void task_cell(void *vp, u64 i, int tid) {
+    (void)tid; Work *w = vp; Ctx *c = w->c; Cell *q = &c->cells[w->order[i]];
+    if (q->nseg == 0) return;
+    if (!q->buf) {
+        if (q->nseg == 1 && q->segs[0].kind == 0) { parse_cell(c, q, c->d + q->segs[0].off, q->segs[0].ulen); return; }
+        q->buf = xmalloc(q->usize); q->owns = 1;
+        u64 o = 0;
+        for (u32 k = 0; k < q->nseg; k++) {
+            Seg *s = &q->segs[k];
+            if (s->kind == 1) { if (inflate_raw(c->d + s->off, s->clen, q->buf + o, s->ulen, 0) != s->ulen) die("compressed block has the wrong length"); }
+            else memcpy(q->buf + o, c->d + s->off, s->ulen);
+            o += s->ulen;
+        }
+    }
+    parse_cell(c, q, q->buf, q->usize);
+    if (q->owns) { free(q->buf); q->buf = NULL; q->owns = 0; }
+}
+static Ctx *g_sort_ctx;
+static int cmp_cell_desc(const void *a, const void *b) {
+    u64 x = g_sort_ctx->cells[*(const u32 *)a].usize, y = g_sort_ctx->cells[*(const u32 *)b].usize;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* ---------- link: turn references into cell indexes ---------- */
+static u64 fnv(const char *s, u64 n) { u64 h = 1469598103934665603ull; for (u64 k = 0; k < n; k++) { h ^= (u8)s[k]; h *= 1099511628211ull; } return h; }
+static u32 hash_find(Ctx *c, const char *s, u64 n) {
+    u64 h = fnv(s, n) & c->hmask;
+    for (;;) { u32 v = c->hash[h]; if (v == NOCELL) return NOCELL; if (strlen(c->cells[v].name) == n && !memcmp(c->cells[v].name, s, n)) return v; h = (h + 1) & c->hmask; }
+}
+static void hash_put(Ctx *c, u32 idx) {
+    const char *s = c->cells[idx].name; u64 n = strlen(s), h = fnv(s, n) & c->hmask;
+    for (;;) { u32 v = c->hash[h]; if (v == NOCELL) { c->hash[h] = idx; return; } if (!strcmp(c->cells[v].name, s)) return; h = (h + 1) & c->hmask; }
+}
+static void hash_build(Ctx *c, u64 want) {
+    u64 cap = 64; while (cap < want * 2 + 16) cap *= 2;
+    free(c->hash); c->hash = xmalloc(sizeof(u32) * cap); c->hmask = cap - 1;
+    for (u64 k = 0; k < cap; k++) c->hash[k] = NOCELL;
+    for (u32 k = 0; k < c->ncell; k++) hash_put(c, k);
+}
+static u32 ghost_cell(Ctx *c, const char *s, u64 n) {
+    Cell *q = new_cell(c); q->ghost = 1; q->key_kind = 2; q->name = xmalloc(n + 1); memcpy(q->name, s, n); q->name[n] = 0;
+    return c->ncell - 1;
+}
+static void link_cells(Ctx *c) {
+    u32 real = c->ncell;
+    /* name of every cell */
+    for (u32 k = 0; k < real; k++) {
+        Cell *q = &c->cells[k];
+        if (q->key_kind == 1) {
+            if (q->key_ref < c->ncellname && c->cellname[q->key_ref].s) { Str s = c->cellname[q->key_ref]; q->name = xmalloc(s.n + 1); memcpy(q->name, s.s, s.n); q->name[s.n] = 0; }
+            else { char tmp[32]; snprintf(tmp, sizeof tmp, "#%llu", (unsigned long long)q->key_ref); q->name = strdup(tmp); }
+        }
+    }
+    hash_build(c, (u64)real + c->ncellname + 1024);
+    /* reference number -> cell: numbers in the name table are looked up by name; cells defined by number count too */
+    c->nbyref = c->ncellname;
+    for (u32 k = 0; k < real; k++) if (c->cells[k].key_kind == 1 && c->cells[k].key_ref + 1 > c->nbyref) c->nbyref = c->cells[k].key_ref + 1;
+    c->byref = xmalloc(sizeof(u32) * (c->nbyref ? c->nbyref : 1));
+    for (u64 k = 0; k < c->nbyref; k++) c->byref[k] = NOCELL;
+    for (u32 k = 0; k < real; k++) if (c->cells[k].key_kind == 1 && c->byref[c->cells[k].key_ref] == NOCELL) c->byref[c->cells[k].key_ref] = k;
+    for (u64 k = 0; k < c->ncellname; k++) if (c->byref[k] == NOCELL && c->cellname[k].s) c->byref[k] = hash_find(c, (const char *)c->cellname[k].s, c->cellname[k].n);
+    /* placements */
+    for (u32 k = 0; k < real; k++) {
+        Cell *q = &c->cells[k];
+        u32 *smap = NULL;
+        if (q->nstr) { smap = xmalloc(sizeof(u32) * q->nstr); for (u32 s = 0; s < q->nstr; s++) smap[s] = NOCELL - 1; }
+        for (u64 p = 0; p < q->npl; p++) {
+            Place *pl = &q->pl[p]; u32 tgt = NOCELL;
+            if (q->ckind[p] == 0) {
+                u64 ref = pl->child;
+                if (ref < c->nbyref) tgt = c->byref[ref];
+                if (tgt == NOCELL) {
+                    /* a cell without content: keep an empty cell under its name and reuse it for the same number */
+                    char tmp[32]; const char *s; u64 n;
+                    if (ref < c->ncellname && c->cellname[ref].s) { s = (const char *)c->cellname[ref].s; n = c->cellname[ref].n; }
+                    else { n = (u64)snprintf(tmp, sizeof tmp, "#%llu", (unsigned long long)ref); s = tmp; }
+                    tgt = hash_find(c, s, n);
+                    if (tgt == NOCELL) { tgt = ghost_cell(c, s, n); q = &c->cells[k]; pl = &q->pl[p]; if ((u64)c->ncell * 2 > c->hmask) hash_build(c, (u64)c->ncell * 2); else hash_put(c, tgt); }
+                    if (ref < c->nbyref) c->byref[ref] = tgt;
+                }
+            } else if (q->ckind[p] == 1) {
+                u32 si = pl->child;
+                if (smap[si] == NOCELL - 1) {
+                    u32 t = hash_find(c, q->strs[si], q->strlen_[si]);
+                    if (t == NOCELL) { t = ghost_cell(c, q->strs[si], q->strlen_[si]); q = &c->cells[k]; pl = &q->pl[p]; if ((u64)c->ncell * 2 > c->hmask) hash_build(c, (u64)c->ncell * 2); else hash_put(c, t); }
+                    smap[si] = t;
+                }
+                tgt = smap[si];
+            }
+            pl->child = tgt;
+        }
+        free(smap); free(q->ckind); q->ckind = NULL;
+    }
+}
+
+/* ---------- 4 boxes ---------- */
+static void box_fwd(const i64 *b, i64 x, i64 y, int ori, i64 *o) {
+    i64 a = b[0], bb = b[1], cc = b[2], d = b[3], t;
+    if (ori & 4) { t = bb; bb = -d; d = -t; }
+    int r = ori & 3;
+    if (r == 1) { i64 na = -d, nb = a, nc = -bb, nd = cc; a = na; bb = nb; cc = nc; d = nd; }
+    else if (r == 2) { i64 na = -cc, nb = -d, nc = -a, nd = -bb; a = na; bb = nb; cc = nc; d = nd; }
+    else if (r == 3) { i64 na = bb, nb = -cc, nc = d, nd = -a; a = na; bb = nb; cc = nc; d = nd; }
+    o[0] = a + x; o[1] = bb + y; o[2] = cc + x; o[3] = d + y;
+}
+static void pt_inv(i64 px, i64 py, i64 x, i64 y, int ori, i64 *ox, i64 *oy) {
+    i64 dx = px - x, dy = py - y, t; int r = ori & 3;
+    if (r == 1) { t = dx; dx = dy; dy = -t; }
+    else if (r == 2) { dx = -dx; dy = -dy; }
+    else if (r == 3) { t = dx; dx = -dy; dy = t; }
+    if (ori & 4) dy = -dy;
+    *ox = dx; *oy = dy;
+}
+/* box of one placement (including its array) in the parent cell coordinates */
+static void place_box(Ctx *c, Cell *q, Place *p, i64 *o) {
+    static const i64 zero[4] = {0, 0, 0, 0};
+    const i64 *cb = (p->child == NOCELL) ? zero : c->cells[p->child].ext;
+    box_fwd(cb, p->x, p->y, p->ori, o);
+    if (p->rep) {
+        RepRec *r = &q->reps[p->rep - 1];
+        i64 x1 = (i64)(r->nx - 1) * r->ax, y1 = (i64)(r->nx - 1) * r->ay, x2 = (i64)(r->ny - 1) * r->bx, y2 = (i64)(r->ny - 1) * r->by;
+        i64 lx0 = 0, lx1 = 0, ly0 = 0, ly1 = 0, xs[3] = {x1, x2, x1 + x2}, ys[3] = {y1, y2, y1 + y2};
+        for (int k = 0; k < 3; k++) { if (xs[k] < lx0) lx0 = xs[k]; if (xs[k] > lx1) lx1 = xs[k]; if (ys[k] < ly0) ly0 = ys[k]; if (ys[k] > ly1) ly1 = ys[k]; }
+        o[0] += lx0; o[1] += ly0; o[2] += lx1; o[3] += ly1;
+    }
+}
+static void cell_extent(Ctx *c, Cell *q) {
+    int hk = 0; i64 kid[4] = {0, 0, 0, 0};
+    for (u64 p = 0; p < q->npl; p++) { i64 b[4]; place_box(c, q, &q->pl[p], b); box_add(&hk, kid, b[0], b[1], b[2], b[3]); }
+    if (q->has_bb && hk) { q->ext[0] = q->bb[0] < kid[0] ? q->bb[0] : kid[0]; q->ext[1] = q->bb[1] < kid[1] ? q->bb[1] : kid[1]; q->ext[2] = q->bb[2] > kid[2] ? q->bb[2] : kid[2]; q->ext[3] = q->bb[3] > kid[3] ? q->bb[3] : kid[3]; q->src = 1; }
+    else if (q->has_bb) { memcpy(q->ext, q->bb, sizeof q->ext); q->src = 1; }
+    else if (hk) { memcpy(q->ext, kid, sizeof q->ext); q->src = 2; }
+    else if (q->has_ab) { memcpy(q->ext, q->ab, sizeof q->ext); q->src = 3; }
+    else { memset(q->ext, 0, sizeof q->ext); q->src = 0; }
+}
+/* Bottom-up order (children first). A cycle is an error. */
+static u32 *topo_order(Ctx *c) {
+    u32 n = c->ncell, no = 0;
+    u32 *order = xmalloc(sizeof(u32) * (n ? n : 1)), *stack = xmalloc(sizeof(u32) * (n ? n : 1)); u64 *pos = xcalloc(n ? n : 1, sizeof(u64));
+    for (u32 k = 0; k < n; k++) c->cells[k].state = 0;
+    for (u32 s0 = 0; s0 < n; s0++) {
+        if (c->cells[s0].state) continue;
+        u32 sp = 0; stack[sp++] = s0; c->cells[s0].state = 1;
+        while (sp) {
+            u32 k = stack[sp - 1]; Cell *q = &c->cells[k]; int pushed = 0;
+            while (pos[k] < q->npl) {
+                u32 ch = q->pl[pos[k]++].child;
+                if (ch == NOCELL) continue;
+                if (c->cells[ch].state == 1) die("reference cycle through cell %s", c->cells[ch].name);
+                if (c->cells[ch].state == 0) { c->cells[ch].state = 1; stack[sp++] = ch; pushed = 1; break; }
+            }
+            if (!pushed) { q->state = 2; order[no++] = k; sp--; }
+        }
+    }
+    free(stack); free(pos);
+    return order;
+}
+
+/* ---------- 5 index ---------- */
+#define GRID_MIN 16
+#define SPAN_MAX 16
+static inline i64 fdiv(i64 a, i64 b) { i64 q = a / b; if ((a % b != 0) && ((a < 0) != (b < 0))) q--; return q; }
+static void task_index(void *vp, u64 i, int tid) {
+    (void)tid; Ctx *c = vp; Cell *q = &c->cells[i];
+    if (q->npl < GRID_MIN) return;
+    int hk = 0; i64 kb[4] = {0, 0, 0, 0};
+    i64 *bx = xmalloc(sizeof(i64) * 4 * q->npl);
+    for (u64 p = 0; p < q->npl; p++) { place_box(c, q, &q->pl[p], bx + 4 * p); box_add(&hk, kb, bx[4 * p], bx[4 * p + 1], bx[4 * p + 2], bx[4 * p + 3]); }
+    u64 g = 1; while (g * g * 2 < q->npl && g < 8192) g++;
+    i64 w = kb[2] - kb[0] + 1, h = kb[3] - kb[1] + 1, side = w > h ? w : h;
+    i64 tile = side / (i64)g + 1;
+    u32 gnx = (u32)(w / tile + 1), gny = (u32)(h / tile + 1);
+    u64 nb = (u64)gnx * gny;
+    u64 *cnt = xcalloc(nb + 1, sizeof(u64)); u64 nbig = 0;
+    for (u64 p = 0; p < q->npl; p++) {
+        i64 *b = bx + 4 * p; i64 cx0 = (b[0] - kb[0]) / tile, cy0 = (b[1] - kb[1]) / tile, cx1 = (b[2] - kb[0]) / tile, cy1 = (b[3] - kb[1]) / tile;
+        if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > SPAN_MAX) { nbig++; continue; }
+        for (i64 yy = cy0; yy <= cy1; yy++) for (i64 xx = cx0; xx <= cx1; xx++) cnt[(u64)yy * gnx + (u64)xx + 1]++;
+    }
+    for (u64 k = 0; k < nb; k++) cnt[k + 1] += cnt[k];
+    u64 tot = cnt[nb];
+    u32 *ent = xmalloc(sizeof(u32) * (tot ? tot : 1)); u32 *big = xmalloc(sizeof(u32) * (nbig ? nbig : 1)); u64 *fill = xmalloc(sizeof(u64) * (nb ? nb : 1));
+    memcpy(fill, cnt, sizeof(u64) * nb);
+    u64 bi = 0;
+    for (u64 p = 0; p < q->npl; p++) {
+        i64 *b = bx + 4 * p; i64 cx0 = (b[0] - kb[0]) / tile, cy0 = (b[1] - kb[1]) / tile, cx1 = (b[2] - kb[0]) / tile, cy1 = (b[3] - kb[1]) / tile;
+        if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > SPAN_MAX) { big[bi++] = (u32)p; continue; }
+        for (i64 yy = cy0; yy <= cy1; yy++) for (i64 xx = cx0; xx <= cx1; xx++) ent[fill[(u64)yy * gnx + (u64)xx]++] = (u32)p;
+    }
+    free(fill); free(bx);
+    q->gx0 = kb[0]; q->gy0 = kb[1]; q->tile = tile; q->gnx = gnx; q->gny = gny; q->goff = cnt; q->gent = ent; q->ngent = tot; q->big = big; q->nbig = nbig;
+}
+
+/* ---------- output file ---------- */
+#define MAGIC "TBLIDX\0\1"
+typedef struct {
+    char magic[8]; double unit; u64 ncell, nplace, nrep, top, nflat, skipped;
+    u64 off_cell, off_place, off_rep, off_goff, off_gent, off_big, off_str, len_str, n_goff, n_gent, n_big;
+    i64 layer, dtype; u64 reserved[8];
+} Header;
+typedef struct {
+    u64 name; i64 x0, y0, x1, y1; u64 p0, np, nflat; i64 gx0, gy0, tile; u64 goff, gent, boff, nbig, r0; u32 gnx, gny, src, flags;
+} CellRec;
+static void wr(FILE *f, const void *p, size_t n) { if (n && fwrite(p, 1, n, f) != n) die("write failed: %s", strerror(errno)); }
+
+typedef struct { char *s; u64 n, cap; } SBuf;
+static u64 sb_add(SBuf *b, const char *s, u64 n) {
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2 + 4096; b->s = xrealloc(b->s, b->cap); }
+    u64 o = b->n; memcpy(b->s + o, s, n); b->s[o + n] = 0; b->n += n + 1; return o;
+}
+
+static int cmd_build(int argc, char **argv) {
+    const char *in = NULL, *out = NULL, *top = NULL; int layer = 108, dtype = 0, jobs = 0;
+    for (int k = 0; k < argc; k++) {
+        if (!strcmp(argv[k], "--boundary") && k + 1 < argc) { char *e; layer = (int)strtol(argv[++k], &e, 10); dtype = 0; if (*e == '/') dtype = (int)strtol(e + 1, &e, 10); if (*e) die("--boundary must look like 108/0"); }
+        else if (!strcmp(argv[k], "--jobs") && k + 1 < argc) jobs = atoi(argv[++k]);
+        else if (!strcmp(argv[k], "--top") && k + 1 < argc) top = argv[++k];
+        else if (argv[k][0] == '-' && argv[k][1] == '-') die("unknown option %s", argv[k]);
+        else if (!in) in = argv[k]; else if (!out) out = argv[k]; else die("too many arguments");
+    }
+    if (!in || !out) die("usage: table build LAYOUT.oas OUT.odb [--boundary 108/0] [--jobs N] [--top NAME]");
+    if (jobs <= 0) { long nc = sysconf(_SC_NPROCESSORS_ONLN); jobs = nc > 0 ? (int)nc : 1; }
+    g_jobs = jobs;
+    double t0 = now();
+    int fd = open(in, O_RDONLY); if (fd < 0) die("cannot open %s: %s", in, strerror(errno));
+    struct stat sb; if (fstat(fd, &sb)) die("cannot stat %s", in);
+    Ctx c; memset(&c, 0, sizeof c); c.n = (u64)sb.st_size; c.layer = layer; c.dtype = dtype;
+    c.d = mmap(NULL, c.n ? c.n : 1, PROT_READ, MAP_PRIVATE, fd, 0); if (c.d == MAP_FAILED) die("cannot map %s: %s", in, strerror(errno));
+    pthread_mutex_init(&c.mu, NULL);
+    printf("+-- OASIS -> index (C, hierarchy kept, arrays kept, no merge) --\n| input    : %s (%.1f MB)\n| output   : %s\n| boundary : layer %d/%d\n| threads  : %d\n+--\n", in, c.n / 1e6, out, layer, dtype, jobs); fflush(stdout);
+    scan_top(&c);
+    double t1 = now(); printf(" [1/5] scan    %8.2fs   %u cells\n", t1 - t0, c.ncell); fflush(stdout);
+    if (c.ncell == 0) die("no cells in file");
+    read_tables(&c);
+    double t2 = now(); printf(" [2/5] names   %8.2fs   %llu cell names, %llu strings\n", t2 - t1, (unsigned long long)c.ncellname, (unsigned long long)c.npropstr); fflush(stdout);
+    /* decode: inflate the blocks of large cells in parallel first, then one task per cell */
+    Work w; w.c = &c; u32 nreal = c.ncell;
+    w.order = xmalloc(sizeof(u32) * nreal); for (u32 k = 0; k < nreal; k++) w.order[k] = k;
+    g_sort_ctx = &c; qsort(w.order, nreal, sizeof(u32), cmp_cell_desc);
+    u64 nblk = 0, total = 0, biggest = 0;
+    for (u32 k = 0; k < nreal; k++) { Cell *q = &c.cells[k]; total += q->usize; if (q->usize > biggest) biggest = q->usize; if (q->usize >= BIG_CELL && q->nseg > 1) nblk += q->nseg; }
+    w.blk = xmalloc((nblk ? nblk : 1) * sizeof *w.blk); nblk = 0;
+    for (u32 k = 0; k < nreal; k++) { Cell *q = &c.cells[k]; if (q->usize >= BIG_CELL && q->nseg > 1) { q->buf = xmalloc(q->usize); q->owns = 1; for (u32 s = 0; s < q->nseg; s++) { w.blk[nblk].cell = k; w.blk[nblk].seg = s; nblk++; } } }
+    par_for(nblk, task_inflate, &w);
+    par_for(nreal, task_cell, &w);
+    u64 nrec = 0, nflat_all = 0, skipped = 0;
+    for (u32 k = 0; k < nreal; k++) { nrec += c.cells[k].npl; nflat_all += c.cells[k].nflat; skipped += c.cells[k].skipped; }
+    double t3 = now(); printf(" [3/5] decode  %8.2fs   %.1f MB uncompressed (largest cell %.1f MB), %llu placement records\n", t3 - t2, total / 1e6, biggest / 1e6, (unsigned long long)nrec); fflush(stdout);
+    link_cells(&c);
+    u32 *order = topo_order(&c);
+    for (u32 k = 0; k < c.ncell; k++) cell_extent(&c, &c.cells[order[k]]);
+    /* top: the largest cell that no other cell places */
+    u8 *used = xcalloc(c.ncell, 1);
+    for (u32 k = 0; k < c.ncell; k++) for (u64 p = 0; p < c.cells[k].npl; p++) if (c.cells[k].pl[p].child != NOCELL) used[c.cells[k].pl[p].child] = 1;
+    u32 topi = NOCELL, nroot = 0;
+    if (top) { for (u32 k = 0; k < c.ncell; k++) if (!strcmp(c.cells[k].name, top)) { topi = k; break; } if (topi == NOCELL) die("top cell '%s' not found", top); }
+    else { for (u32 k = 0; k < c.ncell; k++) if (!used[k] && !c.cells[k].ghost) { nroot++; if (topi == NOCELL || c.cells[k].usize > c.cells[topi].usize) topi = k; } if (topi == NOCELL) die("every cell is placed by another cell"); }
+    /* number of instances if flattened */
+    u64 *leaf = xcalloc(c.ncell, sizeof(u64));
+    for (u32 k = 0; k < c.ncell; k++) {
+        Cell *q = &c.cells[order[k]]; u64 s = 0;
+        if (q->npl == 0) { leaf[order[k]] = 1; continue; }
+        for (u64 p = 0; p < q->npl; p++) { Place *pl = &q->pl[p]; u64 m = pl->rep ? q->reps[pl->rep - 1].nx * q->reps[pl->rep - 1].ny : 1; s += m * (pl->child == NOCELL ? 1 : leaf[pl->child]); }
+        leaf[order[k]] = s;
+    }
+    double t4 = now(); printf(" [4/5] boxes   %8.2fs   %u cells (%u without content)\n", t4 - t3, c.ncell, c.ncell - nreal); fflush(stdout);
+    par_for(c.ncell, task_index, &c);
+    /* write the file */
+    FILE *f = fopen(out, "wb"); if (!f) die("cannot write %s: %s", out, strerror(errno));
+    static char iobuf[1 << 22]; setvbuf(f, iobuf, _IOFBF, sizeof iobuf);
+    Header h; memset(&h, 0, sizeof h); memcpy(h.magic, MAGIC, 8); h.unit = c.unit; h.ncell = c.ncell; h.top = topi; h.layer = layer; h.dtype = dtype; h.skipped = skipped; h.nflat = leaf[topi];
+    SBuf sbuf; memset(&sbuf, 0, sizeof sbuf); sb_add(&sbuf, "", 0);
+    u64 *pstr_off = xcalloc(c.npropstr ? c.npropstr : 1, sizeof(u64));
+    CellRec *cr = xcalloc(c.ncell, sizeof(CellRec));
+    u64 np = 0, nr = 0, ngo = 0, nge = 0, nbg = 0;
+    for (u32 k = 0; k < c.ncell; k++) {
+        Cell *q = &c.cells[k]; CellRec *x = &cr[k];
+        x->name = sb_add(&sbuf, q->name, strlen(q->name)); x->x0 = q->ext[0]; x->y0 = q->ext[1]; x->x1 = q->ext[2]; x->y1 = q->ext[3];
+        x->p0 = np; x->np = q->npl; x->nflat = q->nflat; x->r0 = nr; x->src = (u32)q->src; x->flags = q->ghost ? 1 : 0;
+        x->gx0 = q->gx0; x->gy0 = q->gy0; x->tile = q->tile; x->gnx = q->gnx; x->gny = q->gny; x->goff = ngo; x->gent = nge; x->boff = nbg; x->nbig = q->nbig;
+        np += q->npl; nr += q->nrep; if (q->gnx) { ngo += (u64)q->gnx * q->gny + 1; nge += q->ngent; nbg += q->nbig; }
+        /* turn names into string-table offsets and array numbers into global ones */
+        for (u64 p = 0; p < q->npl; p++) {
+            Place *pl = &q->pl[p];
+            if (pl->rep) pl->rep = (u32)(x->r0 + pl->rep);
+        }
+        for (u32 v = 0; v < q->nnv; v++) {
+            NameVal *nv = &q->nv[v]; u64 off = 0;
+            if (nv->kind == 1) { if (nv->ref < c.npropstr && c.propstr[nv->ref].s) { if (!pstr_off[nv->ref]) pstr_off[nv->ref] = sb_add(&sbuf, (const char *)c.propstr[nv->ref].s, c.propstr[nv->ref].n); off = pstr_off[nv->ref]; } }
+            else off = sb_add(&sbuf, nv->s, nv->n);
+            nv->ref = off;
+        }
+        for (u64 p = 0; p < q->npl; p++) { Place *pl = &q->pl[p]; if (pl->name) { u64 off = q->nv[pl->name - 1].ref; if (off > 0xFFFFFFFFull) die("string table larger than 4 GB"); pl->name = (u32)off; } }
+    }
+    if (nr > 0xFFFFFFFEull) die("too many array records");
+    h.nplace = np; h.nrep = nr; h.n_goff = ngo; h.n_gent = nge; h.n_big = nbg;
+    h.off_cell = sizeof(Header); h.off_place = h.off_cell + sizeof(CellRec) * (u64)c.ncell; h.off_rep = h.off_place + sizeof(Place) * np;
+    h.off_goff = h.off_rep + sizeof(RepRec) * nr; h.off_gent = h.off_goff + 8 * ngo; h.off_big = h.off_gent + 4 * nge; h.off_str = h.off_big + 4 * nbg; h.len_str = sbuf.n;
+    wr(f, &h, sizeof h); wr(f, cr, sizeof(CellRec) * (size_t)c.ncell);
+    for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].pl, sizeof(Place) * c.cells[k].npl);
+    for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].reps, sizeof(RepRec) * c.cells[k].nrep);
+    for (u32 k = 0; k < c.ncell; k++) if (c.cells[k].gnx) wr(f, c.cells[k].goff, 8 * ((size_t)c.cells[k].gnx * c.cells[k].gny + 1));
+    for (u32 k = 0; k < c.ncell; k++) if (c.cells[k].gnx) wr(f, c.cells[k].gent, 4 * c.cells[k].ngent);
+    for (u32 k = 0; k < c.ncell; k++) if (c.cells[k].gnx) wr(f, c.cells[k].big, 4 * c.cells[k].nbig);
+    wr(f, sbuf.s, sbuf.n);
+    if (fclose(f)) die("write failed: %s", strerror(errno));
+    double t5 = now(); u64 osz = h.off_str + h.len_str;
+    printf(" [5/5] index   %8.2fs   wrote %.1f MB\n", t5 - t4, osz / 1e6);
+    u32 nsrc[4] = {0, 0, 0, 0}; for (u32 k = 0; k < nreal; k++) nsrc[c.cells[k].src]++;
+    printf("+-- done --\n| top cell          : %s\n| cells             : %u\n| placement records : %llu  (arrays kept as one record: %llu)\n| expanded rows     : %llu\n| if flattened      : %llu instances\n| output            : %s (%.1f MB)\n| time              : %.2fs total  (scan %.2f, names %.2f, decode %.2f, boxes %.2f, index+write %.2f)\n+--\n",
+           c.cells[topi].name, c.ncell, (unsigned long long)np, (unsigned long long)nr, (unsigned long long)nflat_all, (unsigned long long)leaf[topi], out, osz / 1e6, t5 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4);
+    if (nroot > 1) printf(" ! %u cells are not placed by any other cell; using %s as top (give --top to choose)\n", nroot, c.cells[topi].name);
+    if (skipped) printf(" ! %llu placements with magnification or non-90-degree angle were left out\n", (unsigned long long)skipped);
+    if (nsrc[3] || nsrc[0]) printf(" ! %u cells have neither a shape on layer %d/%d nor placements: %u use the box of all their rectangles and polygons, %u are a point\n", nsrc[3] + nsrc[0], layer, dtype, nsrc[3], nsrc[0]);
+    if (c.ncell > nreal) printf(" ! %u cells are named by placements but have no content in this file\n", c.ncell - nreal);
+    return 0;
+}
+
+/* ---------- reading the output file ---------- */
+typedef struct { const u8 *d; u64 n; const Header *h; const CellRec *cell; const Place *pl; const RepRec *rep; const u64 *goff; const u32 *gent, *big; const char *str; } Db;
+static void db_open(Db *db, const char *path) {
+    int fd = open(path, O_RDONLY); if (fd < 0) die("database not found: %s (run build first)", path);
+    struct stat sb; if (fstat(fd, &sb)) die("cannot stat %s", path);
+    db->n = (u64)sb.st_size; if (db->n < sizeof(Header)) die("%s is not a table index", path);
+    db->d = mmap(NULL, db->n, PROT_READ, MAP_PRIVATE, fd, 0); if (db->d == MAP_FAILED) die("cannot map %s", path);
+    db->h = (const Header *)db->d; if (memcmp(db->h->magic, MAGIC, 8)) die("%s is not a table index (or was written by another version)", path);
+    if (db->h->off_str + db->h->len_str > db->n) die("%s is truncated", path);
+    db->cell = (const CellRec *)(db->d + db->h->off_cell); db->pl = (const Place *)(db->d + db->h->off_place); db->rep = (const RepRec *)(db->d + db->h->off_rep);
+    db->goff = (const u64 *)(db->d + db->h->off_goff); db->gent = (const u32 *)(db->d + db->h->off_gent); db->big = (const u32 *)(db->d + db->h->off_big); db->str = (const char *)(db->d + db->h->off_str);
+}
+typedef struct { u32 child; int ori; i64 x, y; u32 name; } Link;
+typedef struct { Db *db; Link chain[80]; int depth; u64 hits; } Q;
+static void q_emit(Q *q, int leaf) {
+    Db *db = q->db; Link *last = &q->chain[q->depth - 1];
+    static const i64 zero[4] = {0, 0, 0, 0}; i64 b[4], t[4];
+    const CellRec *cc = last->child == NOCELL ? NULL : &db->cell[last->child];
+    if (cc) { b[0] = cc->x0; b[1] = cc->y0; b[2] = cc->x1; b[3] = cc->y1; } else memcpy(b, zero, sizeof b);
+    for (int k = q->depth - 1; k >= 0; k--) { box_fwd(b, q->chain[k].x, q->chain[k].y, q->chain[k].ori, t); memcpy(b, t, sizeof b); }
+    for (int k = 0; k < q->depth; k++) { Link *l = &q->chain[k]; const char *cn = l->child == NOCELL ? "?" : db->str + db->cell[l->child].name; if (k) putchar('/'); if (l->name) fputs(db->str + l->name, stdout); else printf("<%s>", cn); }
+    putchar('\t');
+    for (int k = 0; k < q->depth; k++) { Link *l = &q->chain[k]; if (k) putchar('/'); fputs(l->child == NOCELL ? "?" : db->str + db->cell[l->child].name, stdout); }
+    printf("\t%s\t%lld\t%lld\t%lld\t%lld\n", leaf ? "leaf" : "not-leaf", (long long)b[0], (long long)b[1], (long long)b[2], (long long)b[3]);
+    q->hits++;
+}
+static u64 q_rec(Q *q, u32 ci, i64 px, i64 py);
+static void q_hit(Q *q, const Place *p, i64 ex, i64 ey, u64 *n, i64 px, i64 py) {
+    Db *db = q->db; (*n)++;
+    if (q->depth >= 79) return;
+    Link *l = &q->chain[q->depth++]; l->child = p->child; l->ori = p->ori; l->x = ex; l->y = ey; l->name = p->name;
+    u64 deeper = 0; int haskids = (p->child != NOCELL && db->cell[p->child].np > 0);
+    if (haskids) { i64 lx, ly; pt_inv(px, py, ex, ey, p->ori, &lx, &ly); deeper = q_rec(q, p->child, lx, ly); }
+    if (!deeper) q_emit(q, !haskids);
+    q->depth--;
+}
+static void q_place(Q *q, const Place *p, i64 px, i64 py, u64 *n) {
+    Db *db = q->db; static const i64 zero[4] = {0, 0, 0, 0}; i64 cb[4], ob[4];
+    if (p->child == NOCELL) memcpy(cb, zero, sizeof cb); else { const CellRec *cc = &db->cell[p->child]; cb[0] = cc->x0; cb[1] = cc->y0; cb[2] = cc->x1; cb[3] = cc->y1; }
+    box_fwd(cb, 0, 0, p->ori, ob);
+    if (!p->rep) { if (px >= p->x + ob[0] && px <= p->x + ob[2] && py >= p->y + ob[1] && py <= p->y + ob[3]) q_hit(q, p, p->x, p->y, n, px, py); return; }
+    const RepRec *r = &db->rep[p->rep - 1];
+    if (r->ay == 0 && r->bx == 0) {
+        /* the two directions are independent: compute directly which elements can contain the point */
+        i64 i0 = 0, i1 = (i64)r->nx - 1, j0 = 0, j1 = (i64)r->ny - 1;
+        i64 lo = px - p->x - ob[2], hi = px - p->x - ob[0];
+        if (r->ax > 0) { i64 a = -fdiv(-lo, r->ax), b = fdiv(hi, r->ax); if (a > i0) i0 = a; if (b < i1) i1 = b; }
+        else if (r->ax < 0) { i64 a = -fdiv(-hi, r->ax), b = fdiv(lo, r->ax); if (a > i0) i0 = a; if (b < i1) i1 = b; }
+        else if (lo > 0 || hi < 0) return;
+        lo = py - p->y - ob[3]; hi = py - p->y - ob[1];
+        if (r->by > 0) { i64 a = -fdiv(-lo, r->by), b = fdiv(hi, r->by); if (a > j0) j0 = a; if (b < j1) j1 = b; }
+        else if (r->by < 0) { i64 a = -fdiv(-hi, r->by), b = fdiv(lo, r->by); if (a > j0) j0 = a; if (b < j1) j1 = b; }
+        else if (lo > 0 || hi < 0) return;
+        for (i64 j = j0; j <= j1; j++) for (i64 i = i0; i <= i1; i++) q_hit(q, p, p->x + i * r->ax, p->y + j * r->by, n, px, py);
+    } else {
+        if (r->nx * r->ny > 50000000ull) { fprintf(stderr, "warning: a skewed array with %llu elements was not searched\n", (unsigned long long)(r->nx * r->ny)); return; }
+        for (u64 j = 0; j < r->ny; j++) for (u64 i = 0; i < r->nx; i++) {
+            i64 ex = p->x + (i64)i * r->ax + (i64)j * r->bx, ey = p->y + (i64)i * r->ay + (i64)j * r->by;
+            if (px >= ex + ob[0] && px <= ex + ob[2] && py >= ey + ob[1] && py <= ey + ob[3]) q_hit(q, p, ex, ey, n, px, py);
+        }
+    }
+}
+static u64 q_rec(Q *q, u32 ci, i64 px, i64 py) {
+    Db *db = q->db; const CellRec *c = &db->cell[ci]; const Place *base = db->pl + c->p0; u64 n = 0;
+    if (!c->gnx) { for (u64 k = 0; k < c->np; k++) q_place(q, base + k, px, py, &n); return n; }
+    for (u64 k = 0; k < c->nbig; k++) q_place(q, base + db->big[c->boff + k], px, py, &n);
+    if (px < c->gx0 || py < c->gy0) return n;
+    i64 gx = (px - c->gx0) / c->tile, gy = (py - c->gy0) / c->tile;
+    if (gx >= (i64)c->gnx || gy >= (i64)c->gny) return n;
+    const u64 *go = db->goff + c->goff + (u64)gy * c->gnx + (u64)gx;
+    for (u64 k = go[0]; k < go[1]; k++) q_place(q, base + db->gent[c->gent + k], px, py, &n);
+    return n;
+}
+static int cmd_at(int argc, char **argv) {
+    const char *path = NULL; double vx = 0, vy = 0; int um = 0, na = 0;
+    for (int k = 0; k < argc; k++) { if (!strcmp(argv[k], "--um")) um = 1; else if (!strcmp(argv[k], "--plain")) { } else if (na == 0) { path = argv[k]; na++; } else if (na == 1) { vx = atof(argv[k]); na++; } else if (na == 2) { vy = atof(argv[k]); na++; } }
+    if (na != 3) die("usage: table at OUT.odb X Y [--um]");
+    Db db; db_open(&db, path);
+    i64 px, py;
+    if (um) { double a = vx * db.h->unit, b = vy * db.h->unit; px = (i64)(a < 0 ? a - 0.5 : a + 0.5); py = (i64)(b < 0 ? b - 0.5 : b + 0.5); } else { px = (i64)vx; py = (i64)vy; }
+    Q q; memset(&q, 0, sizeof q); q.db = &db;
+    q_rec(&q, (u32)db.h->top, px, py);
+    return 0;
+}
+static int cmd_dump(int argc, char **argv) {
+    if (argc < 1) die("usage: table dump OUT.odb");
+    Db db; db_open(&db, argv[0]);
+    static char obuf[1 << 22]; setvbuf(stdout, obuf, _IOFBF, sizeof obuf);
+    printf("TOP\t%s\n", db.str + db.cell[db.h->top].name);
+    for (u64 k = 0; k < db.h->ncell; k++) {
+        const CellRec *c = &db.cell[k]; const char *pn = db.str + c->name;
+        printf("C\t%s\t%lld,%lld,%lld,%lld\t%u\t%llu\n", pn, (long long)c->x0, (long long)c->y0, (long long)c->x1, (long long)c->y1, c->src, (unsigned long long)c->nflat);
+        for (u64 p = 0; p < c->np; p++) {
+            const Place *pl = &db.pl[c->p0 + p]; const char *cn = pl->child == NOCELL ? "?" : db.str + db.cell[pl->child].name; const char *nm = pl->name ? db.str + pl->name : "";
+            if (!pl->rep) printf("P\t%s\t%s\t%lld\t%lld\t%d\t%s\n", pn, cn, (long long)pl->x, (long long)pl->y, pl->ori, nm);
+            else { const RepRec *r = &db.rep[pl->rep - 1]; for (u64 j = 0; j < r->ny; j++) for (u64 i = 0; i < r->nx; i++) printf("P\t%s\t%s\t%lld\t%lld\t%d\t%s\n", pn, cn, (long long)(pl->x + (i64)i * r->ax + (i64)j * r->bx), (long long)(pl->y + (i64)i * r->ay + (i64)j * r->by), pl->ori, nm); }
+        }
+    }
+    return 0;
+}
+static int cmd_info(int argc, char **argv) {
+    if (argc < 1) die("usage: table info OUT.odb");
+    Db db; db_open(&db, argv[0]); const Header *h = db.h;
+    printf("top %s\ncells %llu\nplacement_records %llu\narray_records %llu\nflat_instances %llu\nskipped %llu\ngrid_per_um %g\nboundary %lld/%lld\nbytes %llu\n", db.str + db.cell[h->top].name, (unsigned long long)h->ncell, (unsigned long long)h->nplace, (unsigned long long)h->nrep,
+           (unsigned long long)h->nflat, (unsigned long long)h->skipped, h->unit, (long long)h->layer, (long long)h->dtype, (unsigned long long)db.n);
+    return 0;
+}
+/* ---------- convert to SQLite (same tables as table.py --hier in merge mode) ---------- */
+#ifdef WITH_SQLITE
+static void sq(sqlite3 *d, const char *sql) { char *e = NULL; if (sqlite3_exec(d, sql, NULL, NULL, &e) != SQLITE_OK) die("sqlite: %s", e ? e : "?"); }
+typedef struct { i64 dim; u32 child; } DimC;
+static int cmp_dim(const void *a, const void *b) { i64 x = ((const DimC *)a)->dim, y = ((const DimC *)b)->dim; return x < y ? -1 : x > y ? 1 : 0; }
+static int cmd_export(int argc, char **argv) {
+    if (argc < 2) die("usage: table export OUT.odb OUT.db");
+    double t0 = now();
+    Db db; db_open(&db, argv[0]); const Header *h = db.h;
+    remove(argv[1]);
+    sqlite3 *d; if (sqlite3_open(argv[1], &d) != SQLITE_OK) die("cannot create %s", argv[1]);
+    sq(d, "pragma journal_mode=off; pragma synchronous=off; pragma page_size=65536; pragma cache_size=-1000000;"
+          "create table cell(id integer primary key, name text, x0 int, y0 int, x1 int, y1 int, box_src int, n_place int, tile int, ox int, oy int);"
+          "create table place(id integer primary key, parent int, child int, x int, y int, ori int, name text, x0 int, y0 int, x1 int, y1 int, tile int);"
+          "create table meta(key text primary key, value); begin");
+    sqlite3_stmt *ic, *ip;
+    if (sqlite3_prepare_v2(d, "insert into cell values(?,?,?,?,?,?,?,?,?,?,?)", -1, &ic, NULL) != SQLITE_OK) die("sqlite: %s", sqlite3_errmsg(d));
+    if (sqlite3_prepare_v2(d, "insert into place(parent,child,x,y,ori,name,x0,y0,x1,y1,tile) values(?,?,?,?,?,?,?,?,?,?,?)", -1, &ip, NULL) != SQLITE_OK) die("sqlite: %s", sqlite3_errmsg(d));
+    u64 nc = h->ncell, rows = 0;
+    u64 *cnt = xcalloc(nc ? nc : 1, sizeof(u64)); DimC *touched = xmalloc(sizeof(DimC) * (nc ? nc : 1));
+    static const i64 zero[4] = {0, 0, 0, 0};
+    for (u64 k = 0; k < nc; k++) {
+        const CellRec *c = &db.cell[k]; const Place *base = db.pl + c->p0;
+        /* tile size and origin: same algorithm as the Python version (covers 99.9% of the rows), so its "at" can query this file directly */
+        i64 T = 256, ox = 0, oy = 0;
+        if (c->np) {
+            u64 nt = 0, total = 0; int he = 0; i64 e[4] = {0, 0, 0, 0}, maxdim = 0;
+            for (u64 p = 0; p < c->np; p++) {
+                const Place *pl = &base[p]; u64 m = 1; i64 lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+                if (pl->rep) {
+                    const RepRec *r = &db.rep[pl->rep - 1]; m = r->nx * r->ny;
+                    i64 xs[3] = {(i64)(r->nx - 1) * r->ax, (i64)(r->ny - 1) * r->bx, 0}, ys[3] = {(i64)(r->nx - 1) * r->ay, (i64)(r->ny - 1) * r->by, 0}; xs[2] = xs[0] + xs[1]; ys[2] = ys[0] + ys[1];
+                    for (int q = 0; q < 3; q++) { if (xs[q] < lx0) lx0 = xs[q]; if (xs[q] > lx1) lx1 = xs[q]; if (ys[q] < ly0) ly0 = ys[q]; if (ys[q] > ly1) ly1 = ys[q]; }
+                }
+                box_add(&he, e, pl->x + lx0, pl->y + ly0, pl->x + lx1, pl->y + ly1);
+                total += m;
+                if (pl->child != NOCELL) { if (!cnt[pl->child]) touched[nt++].child = pl->child; cnt[pl->child] += m; }
+            }
+            for (u64 q = 0; q < nt; q++) { const CellRec *cc = &db.cell[touched[q].child]; i64 w = cc->x1 - cc->x0, hh = cc->y1 - cc->y0; touched[q].dim = w > hh ? w : hh; if (touched[q].dim > maxdim) maxdim = touched[q].dim; }
+            qsort(touched, nt, sizeof(DimC), cmp_dim);
+            u64 acc = 0;
+            for (u64 q = 0; q < nt; q++) {
+                if (total && (double)acc >= 0.999 * (double)total) break;
+                acc += cnt[touched[q].child];
+                while (T < touched[q].dim) T *= 2;
+            }
+            for (u64 q = 0; q < nt; q++) cnt[touched[q].child] = 0;
+            ox = e[0] - maxdim - T; oy = e[1] - maxdim - T;
+        }
+        sqlite3_bind_int64(ic, 1, (i64)k + 1); sqlite3_bind_text(ic, 2, db.str + c->name, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(ic, 3, c->x0); sqlite3_bind_int64(ic, 4, c->y0); sqlite3_bind_int64(ic, 5, c->x1); sqlite3_bind_int64(ic, 6, c->y1);
+        sqlite3_bind_int64(ic, 7, c->src); sqlite3_bind_int64(ic, 8, (i64)c->nflat); sqlite3_bind_int64(ic, 9, T); sqlite3_bind_int64(ic, 10, ox); sqlite3_bind_int64(ic, 11, oy);
+        if (sqlite3_step(ic) != SQLITE_DONE) die("sqlite: %s", sqlite3_errmsg(d));
+        sqlite3_reset(ic);
+        for (u64 p = 0; p < c->np; p++) {
+            const Place *pl = &base[p]; i64 cb[4], ob[4];
+            if (pl->child == NOCELL) memcpy(cb, zero, sizeof cb); else { const CellRec *cc = &db.cell[pl->child]; cb[0] = cc->x0; cb[1] = cc->y0; cb[2] = cc->x1; cb[3] = cc->y1; }
+            box_fwd(cb, 0, 0, pl->ori, ob);
+            i64 w = ob[2] - ob[0], hh = ob[3] - ob[1]; int big = (w > hh ? w : hh) > T;
+            u64 nx = 1, ny = 1; i64 ax = 0, ay = 0, bx = 0, by = 0;
+            if (pl->rep) { const RepRec *r = &db.rep[pl->rep - 1]; nx = r->nx; ny = r->ny; ax = r->ax; ay = r->ay; bx = r->bx; by = r->by; }
+            sqlite3_bind_int64(ip, 1, (i64)k + 1);
+            if (pl->child == NOCELL) sqlite3_bind_null(ip, 2); else sqlite3_bind_int64(ip, 2, (i64)pl->child + 1);
+            sqlite3_bind_int64(ip, 5, pl->ori);
+            if (pl->name) sqlite3_bind_text(ip, 6, db.str + pl->name, -1, SQLITE_STATIC); else sqlite3_bind_null(ip, 6);
+            for (u64 j = 0; j < ny; j++) for (u64 i = 0; i < nx; i++) {
+                i64 x = pl->x + (i64)i * ax + (i64)j * bx, y = pl->y + (i64)i * ay + (i64)j * by;
+                sqlite3_bind_int64(ip, 3, x); sqlite3_bind_int64(ip, 4, y);
+                sqlite3_bind_int64(ip, 7, x + ob[0]); sqlite3_bind_int64(ip, 8, y + ob[1]); sqlite3_bind_int64(ip, 9, x + ob[2]); sqlite3_bind_int64(ip, 10, y + ob[3]);
+                if (big) sqlite3_bind_null(ip, 11); else sqlite3_bind_int64(ip, 11, ((x + ob[0] - ox) / T) * 16777216 + (y + ob[1] - oy) / T);
+                if (sqlite3_step(ip) != SQLITE_DONE) die("sqlite: %s", sqlite3_errmsg(d));
+                sqlite3_reset(ip); rows++;
+            }
+        }
+    }
+    sqlite3_finalize(ic); sqlite3_finalize(ip);
+    double t1 = now();
+    sq(d, "commit; create index place_pt on place(parent, tile)");
+    double t2 = now();
+    char *m = sqlite3_mprintf("insert into meta values('mode','hier'),('top',%Q),('top_id',%lld),('grid_per_um',%.17g),('boundary','%lld/%lld'),('cells',%lld),('placements',%lld),('flat_instances',%lld),('source','table export'),('warnings','')",
+                              db.str + db.cell[h->top].name, (long long)h->top + 1, h->unit, (long long)h->layer, (long long)h->dtype, (long long)nc, (long long)rows, (long long)h->nflat);
+    sq(d, m); sqlite3_free(m);
+    sqlite3_close(d);
+    struct stat sb; stat(argv[1], &sb);
+    printf("exported %llu cells, %llu placement rows to %s (%.1f MB): rows %.2fs, index %.2fs, total %.2fs\n", (unsigned long long)nc, (unsigned long long)rows, argv[1], sb.st_size / 1e6, t1 - t0, t2 - t1, now() - t0);
+    return 0;
+}
+#else
+static int cmd_export(int argc, char **argv) { (void)argc; (void)argv; die("this build has no SQLite support: compile with -DWITH_SQLITE and -lsqlite3"); return 2; }
+#endif
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: table build|at|dump|info|export ...\n"); return 2; }
+    if (!strcmp(argv[1], "build")) return cmd_build(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "at")) return cmd_at(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "dump")) return cmd_dump(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "info")) return cmd_info(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "export")) return cmd_export(argc - 2, argv + 2);
+    die("unknown command %s", argv[1]); return 2;
+}
