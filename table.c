@@ -9,7 +9,7 @@
  *   table at    OUT.odb X Y [--um]        which cell is at this coordinate (same output as: table.py at --plain)
  *   table dump  OUT.odb                   every cell box and every placement (arrays expanded; for checking)
  *   table info  OUT.odb
- *   table export OUT.odb OUT.db           convert to SQLite (same tables as table.py --hier --merge, so its "at"
+ *   table export OUT.odb OUT.db           convert to SQLite (same tables as table.py --merge, so its "at"
  *                                         can query it and SQL works). Arrays are expanded to one row per element here.
  *                                         Needs -DWITH_SQLITE.
  *
@@ -23,7 +23,7 @@
  *   5 index   each cell gets its own grid index (multi-threaded), laid out straight into the output file.
  *             There is no merge step.
  *
- * Box and name rules are the same as table.py --hier: only rectangles and polygons count on the boundary layer;
+ * Box and name rules are the same as table.py: only rectangles and polygons count on the boundary layer;
  * a cell with neither boundary shapes nor placements falls back to the box of all its rectangles and polygons;
  * the instance name is the second value of S_GDS_PROPERTY; placements with magnification other than 1 or an angle
  * that is not a multiple of 90 are left out and only counted.
@@ -1164,7 +1164,7 @@ static int cmd_info(int argc, char **argv) {
            (unsigned long long)h->nflat, (unsigned long long)h->skipped, h->unit, (long long)h->layer, (long long)h->dtype, (unsigned long long)db.n);
     return 0;
 }
-/* ---------- convert to SQLite (same tables as table.py --hier in merge mode) ---------- */
+/* ---------- convert to SQLite (same tables as table.py in merge mode) ---------- */
 #ifdef WITH_SQLITE
 static void sq(sqlite3 *d, const char *sql) { char *e = NULL; if (sqlite3_exec(d, sql, NULL, NULL, &e) != SQLITE_OK) die("sqlite: %s", e ? e : "?"); }
 typedef struct { i64 dim; u32 child; } DimC;

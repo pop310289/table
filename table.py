@@ -2,19 +2,21 @@
 """OASIS layout -> SQLite: which cell is at a given coordinate. Standard library only.
 
     python3 table.py plan  LAYOUT.oas                       # how the work would be split (cell contents are not decoded)
-    python3 table.py build LAYOUT.oas OUT.db [--boundary 108/0] [--jobs N] [--top NAME] [--hier] [--merge]
+    python3 table.py build LAYOUT.oas OUT.db [--boundary 108/0] [--jobs N] [--top NAME] [--merge] [--top-only]
     python3 table.py at    OUT.db X Y [--um]                # what covers this coordinate
 
 Two table layouts:
-  flat (default)   master(id, name, x0,y0,x1,y1, has_bbox)             one row per cell; box = shapes on --boundary
-                   inst(id, master, x0,y0,x1,y1, ori, name, tile)      one row per instance of the top cell, box in
-                                                                       top coordinates; ori = angle/90 + 4*flip
-  --hier           cell(id, name, box, box_src, n_place, tile, ox, oy) hierarchy kept: one row per placement record
+  default          cell(id, name, box, box_src, n_place, tile, ox, oy) hierarchy kept: one row per placement record
                    place(parent, child, x, y, ori, name, box in the parent coordinates, tile)
                    The box of a cell is the union of its boundary-layer shapes and of everything it places
                    (box_src: 1 boundary layer, 2 only what it places, 3 fallback to all rectangles and polygons, 0 none).
                    A query starts at the top cell, finds the placements covering the point, converts the point to the
                    child coordinates and descends until the lowest level; "at" returns the full path.
+  --top-only       master(id, name, x0,y0,x1,y1, has_bbox)             one row per cell; box = shapes on --boundary
+                   inst(id, master, x0,y0,x1,y1, ori, name, tile)      one row per instance placed directly by the top
+                                                                       cell, box in top coordinates; ori = angle/90 + 4*flip
+                   Only for one-level files: if cells below the top place anything, the command stops with an error
+                   (those placements would be missing from the table). --hier is still accepted and is the default.
   meta(key, value) tile size, origin, unit, source, warnings.
 tile = grid cell number; an instance larger than a tile has tile NULL and is checked separately.
 Coordinates are in file grid units (meta grid_per_um).
@@ -31,13 +33,13 @@ How it runs in parallel:
 Output (the command line does not merge by default; --merge writes one database file):
   not merged  every process writes its own final file with its index (OUT.db.parts/part_NNN.db); OUT.db only holds the
               master/cell table, meta and the list of part files. This removes the single-core merge and index steps.
-              "at" reads the part files by itself. In --hier mode the cell boxes are derived bottom-up from per-worker
+              "at" reads the part files by itself. With the hierarchy kept, the cell boxes are derived bottom-up from per-worker
               statistics (origin range per child cell and orientation) instead of from a finished placement table.
   merged      everything in OUT.db, readable by any SQLite tool. Calling build()/hbuild() directly merges by default
               (parts=False).
   The same job in C is table.c (its own binary index, arrays kept unexpanded).
 
-Files with very many cells (--hier):
+Files with very many cells:
   - If the file carries an offset table (END or START gives the name-table positions and every CELLNAME has
     S_CELL_OFFSET), the file is not scanned; each cell is reached directly. If anything in the table does not check
     out (a missing offset, an offset pointing at another cell or at another table) the full scan is used instead.
@@ -51,7 +53,7 @@ write) with live CPU and memory; on a terminal the line updates in place, otherw
 --plain gives plain text ("at --plain" is tab separated, for programs).
 
 Limits (each prints a warning and is recorded in meta):
-  - Without --hier only the direct placements of the top cell are expanded; deeper levels are not (use --hier).
+  - --top-only keeps only the direct placements of the top cell (see above).
   - A cell without boundary-layer shapes gives its instances a point box (has_bbox=0).
   - Placements with an angle that is not a multiple of 90 or with magnification are left out and only counted.
   - A top cell without compressed blocks is decoded on one core.
@@ -1533,15 +1535,16 @@ def clear_out(out):
     shutil.rmtree(parts_dir(out), ignore_errors=True)
 
 
-def build(path, out, boundary=(108, 0), top=None, jobs=None, tmp=None, quiet=False, tile_cover=0.999, ui=None, parts=False):
+def build(path, out, boundary=(108, 0), top=None, jobs=None, tmp=None, quiet=False, tile_cover=0.999, ui=None, parts=False, strict=False):
     """parts=True: no merge. Every process writes its own final file (out.parts/part_NNN.db); out holds master and meta."""
     t0 = time.time()
     msgs = []
     _G['parts'] = parts; _G['ns'] = 4 if parts else 5
+    _G['strict'] = strict
     clear_out(out)
     say = (lambda *a: None) if quiet or ui else (lambda *a: print(*a, flush=True))
     _G['ui'] = ui
-    _G['mode'] = 'flat: one row per instance'
+    _G['mode'] = 'top cell only: one row per instance placed by the top cell'
     FANCY[0] = bool(ui)
     if ui:
         ui.box('OASIS -> SQLite (%s)' % _G['mode'], [
@@ -1670,6 +1673,11 @@ def _build(path, out, boundary, top, jobs, tmpdir, say, msgs, unit, items, cells
             box = (a, b, c, d) if r == 0 else (-d, a, -b, c) if r == 1 else (-c, -d, -a, -b) if r == 2 else (b, -c, d, -a)
             db.execute('insert into side.mori values(?,?,?,?,?,?)', (mid, ori) + box)
     key2id = dict(db.execute('select key, id from side.mkey'))
+    if hier and _G.get('strict'):
+        db.close()
+        clear_out(out)
+        raise ValueError('this file has more than one level: %d placements sit inside cells below the top cell, and --top-only would leave '
+                         'them out. Run without --top-only to keep the hierarchy.' % hier)
     if hier:
         warn(msgs, '%d placements inside master cells are not expanded (hierarchy below top)' % hier)
     if nobox:
@@ -2444,7 +2452,8 @@ def main(argv=None):
     p = sub.add_parser('plan'); p.add_argument('oas'); p.add_argument('--jobs', type=int); p.add_argument('--plain', action='store_true')
     p = sub.add_parser('build'); p.add_argument('oas'); p.add_argument('db')
     p.add_argument('--boundary', default='108/0'); p.add_argument('--top'); p.add_argument('--jobs', type=int); p.add_argument('--tmp')
-    p.add_argument('--hier', action='store_true', help='keep the hierarchy: one row per placement record, queries descend level by level')
+    p.add_argument('--hier', action='store_true', help='keep the hierarchy (now the default; accepted for compatibility)')
+    p.add_argument('--top-only', action='store_true', help='only the direct placements of the top cell, one row per instance; an error if the file has deeper levels')
     p.add_argument('--plain', action='store_true', help='no progress lines or boxes, only a few plain text lines')
     p.add_argument('--merge', action='store_true', help='merge into a single database file (default: every process writes its own part file under DB.parts/)')
     p = sub.add_parser('at'); p.add_argument('db'); p.add_argument('x', type=float); p.add_argument('y', type=float)
@@ -2495,7 +2504,12 @@ def main(argv=None):
         digits = lambda v: bool(v) and all(ch in '0123456789' for ch in v)      # str.isascii needs Python 3.7
         if not digits(l) or (dt and not digits(dt)):
             ap.error('--boundary must look like 108/0 (layer/datatype, digits only); got %r' % a.boundary)
-        (hbuild if a.hier else build)(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge)
+        if a.top_only and a.hier:
+            ap.error('--top-only and --hier cannot be used together')
+        if a.top_only:
+            build(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge, strict=True)
+        else:
+            hbuild(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge)
     else:
         if not os.path.isfile(a.db):
             raise OSError('database not found: %s (run build first)' % a.db)
