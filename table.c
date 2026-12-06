@@ -371,6 +371,13 @@ typedef struct { i64 b[4]; u32 li, pad; } ShRaw;
    own = box of the cell's own shapes; sub = own plus everything below; margin = how far a child's sub box sticks out of the child's cell box. */
 typedef struct { u64 s0, n, nbig, goff; i64 ox, oy, tile; i64 own[4], sub[4], margin; u32 gnx, gny, has_own, has_sub; } ShCell;
 typedef struct { u64 nlayer, nshape, ngoff, approx, off_lay, off_cell, off_box, off_goff; } ShHead;
+/* a shape whose box is not its outline: shapes sh[sh0 .. sh0+cnt) of the cell share one outline of np polygons (first polygon p0, first vertex v0);
+   vertices are relative to the record origin, and the origin of shape k is (sh[k].b[0] - bx0, sh[k].b[1] - by0). np = 0: only the box is known. */
+typedef struct { u64 sh0, cnt, v0; i64 bx0, by0; u32 p0, np; } OddRec;
+typedef struct { i64 x, y; u64 ref; char *s; u32 layer, type; int kind; } TextRec;
+/* one row of the outline table: the box (cell coordinates) of one or more shapes that are not their box, and their outline as text
+   "[[[x,y],...],...]" at soff in the string area (slen = 0: only the box is known) */
+typedef struct { u64 cell, li; i64 b[4]; u64 soff, slen; } OddRow;   /* kind 1: TEXTSTRING number in ref, 2: the string itself in s */
 typedef struct { int kind; u64 ref; char *s; u64 n; } NameVal;                          /* instance name: 1 PROPSTRING reference, 2 string */
 typedef struct {
     int key_kind; u64 key_ref; char *name;     /* CELL record: 1 by reference number, 2 by name. name = the final name */
@@ -387,6 +394,9 @@ typedef struct {
     /* index */
     i64 gx0, gy0, tile; u32 gnx, gny; u64 *goff; u32 *gent; u64 ngent; u32 *big; u64 nbig;
     ShRaw *sh; u64 nsh, csh, approx; ShCell *shc; i64 *shb; u64 *shgo; u64 nshgo;
+    OddRec *odd; u64 nodd, codd; i64 *gv; u64 ngv, cgv; u32 *gpn; u64 ngp, cgp;   /* outlines (only with want_geo) */
+    TextRec *txt; u64 ntxt, ctxt;
+    OddRow *orow; u64 norow; char *ostr; u64 nostr, costr;                          /* outline rows for the index file (build --shapes) */                                                   /* text records (only with want_text) */
     int state;
 } Cell;
 typedef struct { const u8 *s; u64 n; } Str;
@@ -399,6 +409,7 @@ typedef struct {
     u8 *prop_target; u64 nprop_target;  /* is this PROPNAME reference S_GDS_PROPERTY */
     int layer, dtype;
     int nshl; u64 shl[MAXSHL][2];
+    int want_geo, want_text; Str *textstr; u64 ntextstr;   /* TEXTSTRING number -> string */
     u32 *byref; u64 nbyref;             /* CELLNAME reference number -> cell index */
     u32 *hash; u64 hmask;               /* name -> cell index */
     u8 **keep; u32 nkeep, ckeep;        /* inflated name-table buffers; strings point into them, so they must stay alive */
@@ -541,7 +552,7 @@ static void grow_str(Str **v, u64 *n, u64 need) {
 }
 static void read_tables(Ctx *c) {
     u64 nx_cell = 0, nx_prop = 0, nx_pstr = 0, hi_cell = 0, hi_pstr = 0;
-    u64 cap_cell = 0, cap_pstr = 0, cap_pn = 0;
+    u64 cap_cell = 0, cap_pstr = 0, cap_pn = 0, nx_text = 0, cap_text = 0;
     for (u32 t = 0; t < c->ntab; t++) {
         Seg *sg = &c->tabs[t]; const u8 *b; u64 bn;
         if (sg->kind == 1) {
@@ -564,6 +575,9 @@ static void read_tables(Ctx *c) {
             } else if (rid == 9 || rid == 10) {
                 s = rstr(&r, &ln); u64 ref = (rid == 10) ? ru(&r) : nx_pstr++;
                 grow_str(&c->propstr, &cap_pstr, ref + 1); c->propstr[ref].s = s; c->propstr[ref].n = ln; if (ref + 1 > hi_pstr) hi_pstr = ref + 1;
+            } else if (rid == 5 || rid == 6) {
+                s = rstr(&r, &ln); u64 ref = (rid == 6) ? ru(&r) : nx_text++;
+                grow_str(&c->textstr, &cap_text, ref + 1); c->textstr[ref].s = s; c->textstr[ref].n = ln; if (ref + 1 > c->ntextstr) c->ntextstr = ref + 1;
             } else skip_record(&r, rid);
         }
     }
@@ -649,6 +663,114 @@ static int path_box(const i64 *px, const i64 *py, u64 n, i64 hw, i64 es, i64 ee,
     }
     return 1;
 }
+/* ---------- real outlines and text (used by the connectivity check) ---------- */
+static void gv_push(Cell *q, i64 x, i64 y) {
+    if (q->ngv + 2 > q->cgv) { q->cgv = q->cgv ? q->cgv * 2 : 64; q->gv = xrealloc(q->gv, 8 * q->cgv); }
+    q->gv[q->ngv++] = x; q->gv[q->ngv++] = y;
+}
+/* the shapes pushed since sh0 are not their box; b = their box relative to the record origin */
+static OddRec *odd_new(Cell *q, u64 sh0, const i64 *b) {
+    if (q->nodd == q->codd) { q->codd = q->codd ? q->codd * 2 : 16; q->odd = xrealloc(q->odd, sizeof(OddRec) * q->codd); }
+    OddRec *o = &q->odd[q->nodd++]; o->sh0 = sh0; o->cnt = q->nsh - sh0; o->v0 = q->ngv / 2; o->p0 = (u32)q->ngp; o->np = 0; o->bx0 = b[0]; o->by0 = b[1];
+    return o;
+}
+static void odd_poly(Cell *q, OddRec *o, const i64 *vx, const i64 *vy, u32 n) {
+    for (u32 k = 0; k < n; k++) gv_push(q, vx[k], vy[k]);
+    if (q->ngp == q->cgp) { q->cgp = q->cgp ? q->cgp * 2 : 16; q->gpn = xrealloc(q->gpn, 4 * q->cgp); }
+    q->gpn[q->ngp++] = n; o->np++;
+}
+/* four vertices that are exactly the four corners of the box: the box is the outline */
+static int poly_is_box(const i64 *vx, const i64 *vy, u64 n, const i64 *b) {
+    if (n != 4) return 0;
+    int seen = 0;
+    for (int k = 0; k < 4; k++) {
+        int cx = vx[k] == b[0] ? 0 : vx[k] == b[2] ? 1 : -1, cy = vy[k] == b[1] ? 0 : vy[k] == b[3] ? 1 : -1;
+        if (cx < 0 || cy < 0) return 0;
+        seen |= 1 << (cx * 2 + cy);
+        if (b[0] == b[2] || b[1] == b[3]) return 0;
+    }
+    return seen == 15;
+}
+/* polygon point list -> every vertex, starting with (0,0). The two all-manhattan forms leave out the last vertex; it is added here. */
+static void rd_plist_poly(R *r, i64 **px, i64 **py, u64 *pn, u64 *pcap) {
+    u64 t = r->p < r->e ? *r->p : 9;
+    rd_plist_pts(r, px, py, pn, pcap);
+    u64 n = *pn;
+    if (n + 2 > *pcap) { *pcap = n + 16; *px = xrealloc(*px, *pcap * 8); *py = xrealloc(*py, *pcap * 8); }
+    memmove(*px + 1, *px, n * 8); memmove(*py + 1, *py, n * 8); (*px)[0] = 0; (*py)[0] = 0; n++;
+    if (t < 2 && n > 1) {
+        int last_vertical = (((n - 1) % 2 == 0) == (t == 0));
+        if (last_vertical) { (*px)[n] = 0; (*py)[n] = (*py)[n - 1]; } else { (*px)[n] = (*px)[n - 1]; (*py)[n] = 0; }
+        n++;
+    }
+    *pn = n;
+}
+/* a path whose segments are all horizontal or vertical -> one rectangle per segment (same arithmetic as path_box). Nothing is added for a slanted path. */
+static void path_polys(Cell *q, OddRec *o, const i64 *px, const i64 *py, u64 n, i64 hw, i64 es, i64 ee) {
+    u64 nseg = 0; i64 qx = 0, qy = 0;
+    for (u64 k = 0; k < n; k++) { if (px[k] != qx || py[k] != qy) { nseg++; if (px[k] != qx && py[k] != qy) return; } qx = px[k]; qy = py[k]; }
+    if (!nseg) return;
+    u64 si = 0; qx = qy = 0;
+    for (u64 k = 0; k < n; k++) {
+        i64 x = px[k], y = py[k], b[4];
+        if (x == qx && y == qy) continue;
+        i64 a = si == 0 ? es : hw, e = si == nseg - 1 ? ee : hw;
+        if (y == qy) { if (x > qx) { b[0] = qx - a; b[2] = x + e; } else { b[0] = x - e; b[2] = qx + a; } b[1] = qy - hw; b[3] = qy + hw; }
+        else { if (y > qy) { b[1] = qy - a; b[3] = y + e; } else { b[1] = y - e; b[3] = qy + a; } b[0] = qx - hw; b[2] = qx + hw; }
+        i64 vx[4] = {b[0], b[2], b[2], b[0]}, vy[4] = {b[1], b[1], b[3], b[3]};
+        odd_poly(q, o, vx, vy, 4);
+        si++; qx = x; qy = y;
+    }
+}
+/* vertices of a CTRAPEZOID of type t (w, h already completed); 0 when the type is a plain rectangle */
+static u32 ctrap_poly(u64 t, i64 w, i64 h, i64 *vx, i64 *vy) {
+    u32 n = 0;
+    switch (t) {
+    case 0: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = h; vx[2] = w - h; vy[2] = h; vx[3] = w; vy[3] = 0; break;
+    case 1: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = h; vx[2] = w; vy[2] = h; vx[3] = w - h; vy[3] = 0; break;
+    case 2: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = h; vy[1] = h; vx[2] = w; vy[2] = h; vx[3] = w; vy[3] = 0; break;
+    case 3: n = 4; vx[0] = h; vy[0] = 0; vx[1] = 0; vy[1] = h; vx[2] = w; vy[2] = h; vx[3] = w; vy[3] = 0; break;
+    case 4: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = h; vy[1] = h; vx[2] = w - h; vy[2] = h; vx[3] = w; vy[3] = 0; break;
+    case 5: n = 4; vx[0] = h; vy[0] = 0; vx[1] = 0; vy[1] = h; vx[2] = w; vy[2] = h; vx[3] = w - h; vy[3] = 0; break;
+    case 6: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = h; vy[1] = h; vx[2] = w; vy[2] = h; vx[3] = w - h; vy[3] = 0; break;
+    case 7: n = 4; vx[0] = h; vy[0] = 0; vx[1] = 0; vy[1] = h; vx[2] = w - h; vy[2] = h; vx[3] = w; vy[3] = 0; break;
+    case 8: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = h; vx[2] = w; vy[2] = h - w; vx[3] = w; vy[3] = 0; break;
+    case 9: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = h - w; vx[2] = w; vy[2] = h; vx[3] = w; vy[3] = 0; break;
+    case 10: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = h; vx[2] = w; vy[2] = h; vx[3] = w; vy[3] = w; break;
+    case 11: n = 4; vx[0] = 0; vy[0] = w; vx[1] = 0; vy[1] = h; vx[2] = w; vy[2] = h; vx[3] = w; vy[3] = 0; break;
+    case 12: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = h; vx[2] = w; vy[2] = h - w; vx[3] = w; vy[3] = w; break;
+    case 13: n = 4; vx[0] = 0; vy[0] = w; vx[1] = 0; vy[1] = h - w; vx[2] = w; vy[2] = h; vx[3] = w; vy[3] = 0; break;
+    case 14: n = 4; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = h - w; vx[2] = w; vy[2] = h; vx[3] = w; vy[3] = w; break;
+    case 15: n = 4; vx[0] = 0; vy[0] = w; vx[1] = 0; vy[1] = h; vx[2] = w; vy[2] = h - w; vx[3] = w; vy[3] = 0; break;
+    case 16: n = 3; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = w; vx[2] = w; vy[2] = 0; break;
+    case 17: n = 3; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = w; vx[2] = w; vy[2] = w; break;
+    case 18: n = 3; vx[0] = 0; vy[0] = 0; vx[1] = w; vy[1] = w; vx[2] = w; vy[2] = 0; break;
+    case 19: n = 3; vx[0] = 0; vy[0] = w; vx[1] = w; vy[1] = w; vx[2] = w; vy[2] = 0; break;
+    case 20: n = 3; vx[0] = 0; vy[0] = 0; vx[1] = h; vy[1] = h; vx[2] = 2 * h; vy[2] = 0; break;
+    case 21: n = 3; vx[0] = 0; vy[0] = h; vx[1] = 2 * h; vy[1] = h; vx[2] = h; vy[2] = 0; break;
+    case 22: n = 3; vx[0] = 0; vy[0] = 0; vx[1] = 0; vy[1] = 2 * w; vx[2] = w; vy[2] = w; break;
+    case 23: n = 3; vx[0] = 0; vy[0] = w; vx[1] = w; vy[1] = 2 * w; vx[2] = w; vy[2] = 0; break;
+    default: break;
+    }
+    return n;
+}
+/* vertices of a TRAPEZOID; da, db = the two signed offsets */
+static u32 trap_poly(int vertical, i64 w, i64 h, i64 da, i64 db, i64 *vx, i64 *vy) {
+    i64 a0 = da > 0 ? da : 0, a1 = da < 0 ? da : 0, b0 = db > 0 ? db : 0, b1 = db < 0 ? db : 0;
+    if (vertical) { vx[0] = 0; vy[0] = a0; vx[1] = 0; vy[1] = h + b1; vx[2] = w; vy[2] = h - b0; vx[3] = w; vy[3] = -a1; }
+    else { vx[0] = a0; vy[0] = h; vx[1] = w + b1; vy[1] = h; vx[2] = w - b0; vy[2] = 0; vx[3] = -a1; vy[3] = 0; }
+    return 4;
+}
+static void txt_push(Cell *q, int kind, u64 ref, const u8 *s, u64 n, u64 l, u64 t, i64 x, i64 y) {
+    if (q->ntxt == q->ctxt) { q->ctxt = q->ctxt ? q->ctxt * 2 : 8; q->txt = xrealloc(q->txt, sizeof(TextRec) * q->ctxt); }
+    TextRec *e = &q->txt[q->ntxt++]; memset(e, 0, sizeof *e); e->kind = kind; e->ref = ref; e->layer = (u32)l; e->type = (u32)t; e->x = x; e->y = y;
+    if (kind == 2) { e->s = xmalloc(n + 1); memcpy(e->s, s, n); e->s[n] = 0; }
+}
+static void txt_emit(Cell *q, int kind, u64 ref, const u8 *s, u64 n, u64 l, u64 t, i64 x, i64 y, const Rep *rp) {
+    if (!rp || rp->kind == 0) { txt_push(q, kind, ref, s, n, l, t, x, y); return; }
+    if (rp->kind == 1) { for (u64 j = 0; j < rp->ny; j++) for (u64 i = 0; i < rp->nx; i++) txt_push(q, kind, ref, s, n, l, t, x + (i64)i * rp->ax + (i64)j * rp->bx, y + (i64)i * rp->ay + (i64)j * rp->by); }
+    else for (u64 k = 0; k < rp->n; k++) txt_push(q, kind, ref, s, n, l, t, x + rp->xs[k], y + rp->ys[k]);
+}
 static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
     R r = {buf, buf + n};
     int cell_kind = -1; u64 cell_ref = 0; u32 cell_str_i = 0;   /* cell of the current placement: -1 unset, 0 reference number, 1 string */
@@ -660,6 +782,8 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
     u64 gl = (u64)-1, gd = (u64)-1; i64 gx = 0, gy = 0, gw = 0, gh = 0, tx = 0, ty = 0; i64 gpl[4] = {0, 0, 0, 0}; int have_gpl = 0;
     u64 L = (u64)c->layer, Dt = (u64)c->dtype;
     i64 hw = 0, es = 0, ee = 0, rad = 0; u64 ctype = 0; i64 *ptx = NULL, *pty = NULL; u64 pn = 0, pcap = 0; int have_pts = 0;
+    i64 *gpx = NULL, *gpy = NULL; u64 gpn = 0, gpcap = 0;             /* polygon vertices (want_geo) */
+    int tkind = 0; u64 tref = 0, tl = 0, tt = 0, tsn = 0; u8 *tsp = NULL; /* text string (number or copy), text layer and type: each is remembered */
     while (r.p < r.e) {
         u8 rid = rb(&r);
         if (rid == 17 || rid == 18) {
@@ -753,14 +877,27 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
         } else if (rid == 21) {
             u8 info = rb(&r);
             if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
-            if (info & 32) { rd_plist(&r, gpl); have_gpl = 1; }
+            if (info & 32) {
+                if (c->want_geo) {
+                    rd_plist_poly(&r, &gpx, &gpy, &gpn, &gpcap);
+                    gpl[0] = gpl[1] = gpl[2] = gpl[3] = 0;
+                    for (u64 k = 0; k < gpn; k++) { if (gpx[k] < gpl[0]) gpl[0] = gpx[k]; if (gpx[k] > gpl[2]) gpl[2] = gpx[k]; if (gpy[k] < gpl[1]) gpl[1] = gpy[k]; if (gpy[k] > gpl[3]) gpl[3] = gpy[k]; }
+                } else rd_plist(&r, gpl);
+                have_gpl = 1;
+            }
             if (info & 16) { i64 v = rs(&r); gx = rel ? gx + v : v; }
             if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
             int hasrep = 0;
             if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
             if (have_gpl) {
                 box_add(&q->has_ab, q->ab, gx + gpl[0], gy + gpl[1], gx + gpl[2], gy + gpl[3]);
-                if (c->nshl) { int li = sh_li(c, gl, gd); if (li >= 0) sh_emit(q, li, gpl, gx, gy, hasrep ? &cur : NULL); }
+                if (c->nshl) {
+                    int li = sh_li(c, gl, gd);
+                    if (li >= 0) {
+                        u64 s0 = q->nsh; sh_emit(q, li, gpl, gx, gy, hasrep ? &cur : NULL);
+                        if (c->want_geo && !poly_is_box(gpx, gpy, gpn, gpl)) { OddRec *o = odd_new(q, s0, gpl); odd_poly(q, o, gpx, gpy, (u32)gpn); }
+                    }
+                }
                 if (gl == L && gd == Dt) {
                     if (hasrep) box_add(&q->has_bb, q->bb, gx + cur.lx0 + gpl[0], gy + cur.ly0 + gpl[1], gx + cur.lx1 + gpl[2], gy + cur.ly1 + gpl[3]);
                     else box_add(&q->has_bb, q->bb, gx + gpl[0], gy + gpl[1], gx + gpl[2], gy + gpl[3]);
@@ -780,16 +917,23 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
             if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
             int hasrep = 0;
             if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
-            if (c->nshl && have_pts) { int li = sh_li(c, gl, gd); if (li >= 0) { if (!path_box(ptx, pty, pn, hw, es, ee, b)) q->approx++; sh_emit(q, li, b, gx, gy, hasrep ? &cur : NULL); } }
+            if (c->nshl && have_pts) {
+                int li = sh_li(c, gl, gd);
+                if (li >= 0) {
+                    if (!path_box(ptx, pty, pn, hw, es, ee, b)) q->approx++;
+                    u64 s0 = q->nsh; sh_emit(q, li, b, gx, gy, hasrep ? &cur : NULL);
+                    if (c->want_geo && pn > 1) { OddRec *o = odd_new(q, s0, b); path_polys(q, o, ptx, pty, pn, hw, es, ee); }
+                }
+            }
         } else if (rid >= 23 && rid <= 27) {
-            u8 info = rb(&r);
+            u8 info = rb(&r); i64 tda = 0, tdb = 0;
             if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
             if (rid == 27) { if (info & 32) rad = (i64)ru(&r); }
             else {
                 if (rid == 26 && (info & 128)) ctype = ru(&r);
                 if (info & 64) gw = (i64)ru(&r);
                 if (info & 32) gh = (i64)ru(&r);
-                if (rid == 23) { ru(&r); ru(&r); } else if (rid != 26) ru(&r);
+                if (rid == 23) { tda = rs(&r); tdb = rs(&r); } else if (rid == 24) tda = rs(&r); else if (rid == 25) tdb = rs(&r);
                 /* these types give one side only; the other follows from the type and also becomes the remembered width / height */
                 if (rid == 26 && ctype >= 16 && ctype != 24) { if (ctype == 20 || ctype == 21) gw = 2 * gh; else if (ctype == 22 || ctype == 23) gh = 2 * gw; else gh = gw; }
             }
@@ -799,15 +943,27 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
             if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
             if (c->nshl && (rid != 27 || rad > 0)) {
                 int li = sh_li(c, gl, gd);
-                if (li >= 0) { i64 b[4] = {0, 0, gw, gh}; if (rid == 27) { b[0] = b[1] = -rad; b[2] = b[3] = rad; } sh_emit(q, li, b, gx, gy, hasrep ? &cur : NULL); }
+                if (li >= 0) {
+                    i64 b[4] = {0, 0, gw, gh}; if (rid == 27) { b[0] = b[1] = -rad; b[2] = b[3] = rad; }
+                    u64 s0 = q->nsh; sh_emit(q, li, b, gx, gy, hasrep ? &cur : NULL);
+                    if (c->want_geo && rid != 27) {
+                        i64 vx[4], vy[4]; u32 nv = rid == 26 ? ctrap_poly(ctype, gw, gh, vx, vy) : trap_poly((info & 128) != 0, gw, gh, tda, tdb, vx, vy);
+                        if (nv && !poly_is_box(vx, vy, nv, b)) { OddRec *o = odd_new(q, s0, b); odd_poly(q, o, vx, vy, nv); }
+                    }
+                }
             }
         } else if (rid == 19) {
             u8 info = rb(&r); u64 ln;
-            if (info & 64) { if (info & 32) ru(&r); else rstr(&r, &ln); }
-            if (info & 1) ru(&r); if (info & 2) ru(&r);
+            if (info & 64) {
+                if (info & 32) { tkind = 1; tref = ru(&r); }
+                else { const u8 *ts = rstr(&r, &ln); tkind = 2; if (c->want_text) { tsp = xrealloc(tsp, ln + 1); memcpy(tsp, ts, ln); tsn = ln; } }
+            }
+            if (info & 1) tl = ru(&r); if (info & 2) tt = ru(&r);
             if (info & 16) { i64 v = rs(&r); tx = rel ? tx + v : v; }
             if (info & 8) { i64 v = rs(&r); ty = rel ? ty + v : v; }
-            if (info & 4) rd_rep(&r, &cur, 0);
+            int hasrep = 0;
+            if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
+            if (c->want_text && tkind) txt_emit(q, tkind, tref, tsp, tsn, tl, tt, tx, ty, hasrep ? &cur : NULL);
         } else if (rid == 15) rel = 0;
         else if (rid == 16) rel = 1;
         else if (rid == 0) { }
@@ -822,7 +978,7 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
         } else die("record %d inside cell content", rid);
     }
     (void)tx; (void)ty;
-    free(cur.xs); free(cur.ys); free(ptx); free(pty);
+    free(cur.xs); free(cur.ys); free(ptx); free(pty); free(gpx); free(gpy); free(tsp);
 }
 #define BIG_CELL (32u << 20)
 typedef struct { Ctx *c; u32 *order; struct { u32 cell, seg; } *blk; } Work;
@@ -971,10 +1127,70 @@ static void place_box_of(Cell *q, Place *p, const i64 *cb, i64 *o) {
     }
 }
 /* one cell: sort its shape boxes by layer and bucket */
+/* Outline rows of one cell, in the order the shapes were written. A shape with a plain rectangle on exactly the same box is left out
+   (together they are that box); several shapes with the same box become one row. */
+typedef struct { u32 li, rec; u64 seq; i64 b[4], ox, oy; } OddE;
+typedef struct { u32 li; i64 b[4]; } PlainB;
+static int cmp_plainb(const void *a, const void *b) {
+    const PlainB *x = a, *y = b; if (x->li != y->li) return x->li < y->li ? -1 : 1;
+    for (int k = 0; k < 4; k++) if (x->b[k] != y->b[k]) return x->b[k] < y->b[k] ? -1 : 1;
+    return 0;
+}
+static int cmp_odde(const void *a, const void *b) {
+    const OddE *x = a, *y = b; if (x->li != y->li) return x->li < y->li ? -1 : 1;
+    for (int k = 0; k < 4; k++) if (x->b[k] != y->b[k]) return x->b[k] < y->b[k] ? -1 : 1;
+    return x->seq < y->seq ? -1 : x->seq > y->seq;
+}
+static int cmp_oddrow_first(const void *a, const void *b) { u64 x = ((const OddRow *)a)->cell, y = ((const OddRow *)b)->cell; return x < y ? -1 : x > y; }
+static void ostr_add(Cell *q, const char *t, u64 n) {
+    if (q->nostr + n + 1 > q->costr) { q->costr = (q->nostr + n + 1) * 2 + 64; q->ostr = xrealloc(q->ostr, q->costr); }
+    memcpy(q->ostr + q->nostr, t, n); q->nostr += n;
+}
+static void odd_pack(Cell *q, u64 cellidx) {
+    if (!q->nodd) return;
+    u64 ne = 0; for (u64 k = 0; k < q->nodd; k++) ne += q->odd[k].cnt;
+    if (!ne) return;
+    OddE *e = xmalloc(sizeof(OddE) * ne); u8 haslay[MAXSHL]; memset(haslay, 0, sizeof haslay); u8 *isodd = xcalloc(q->nsh, 1); u64 n = 0;
+    for (u64 k = 0; k < q->nodd; k++) for (u64 j = 0; j < q->odd[k].cnt; j++) {
+        ShRaw *sh = &q->sh[q->odd[k].sh0 + j]; OddE *x = &e[n];
+        x->li = sh->li; x->rec = (u32)k; x->seq = n; memcpy(x->b, sh->b, sizeof x->b); x->ox = sh->b[0] - q->odd[k].bx0; x->oy = sh->b[1] - q->odd[k].by0;
+        haslay[sh->li] = 1; isodd[q->odd[k].sh0 + j] = 1; n++;
+    }
+    u64 np = 0; for (u64 k = 0; k < q->nsh; k++) if (!isodd[k] && haslay[q->sh[k].li]) np++;
+    PlainB *pb = xmalloc(sizeof(PlainB) * (np ? np : 1)); np = 0;
+    for (u64 k = 0; k < q->nsh; k++) if (!isodd[k] && haslay[q->sh[k].li]) { pb[np].li = q->sh[k].li; memcpy(pb[np].b, q->sh[k].b, sizeof pb[np].b); np++; }
+    qsort(pb, np, sizeof(PlainB), cmp_plainb);
+    u64 m = 0;
+    for (u64 k = 0; k < ne; k++) { PlainB key; key.li = e[k].li; memcpy(key.b, e[k].b, sizeof key.b); if (!bsearch(&key, pb, np, sizeof(PlainB), cmp_plainb)) e[m++] = e[k]; }
+    qsort(e, m, sizeof(OddE), cmp_odde);
+    q->orow = xmalloc(sizeof(OddRow) * (m ? m : 1)); q->norow = 0;
+    for (u64 k = 0; k < m;) {
+        u64 j = k; int known = 1;
+        while (j < m && e[j].li == e[k].li && !memcmp(e[j].b, e[k].b, sizeof e[k].b)) { if (q->odd[e[j].rec].np == 0) known = 0; j++; }
+        OddRow *r = &q->orow[q->norow++]; r->cell = e[k].seq; r->li = e[k].li; memcpy(r->b, e[k].b, sizeof r->b); r->soff = q->nostr; r->slen = 0;     /* cell holds the order for now */
+        if (known) {
+            char tmp[64]; int first = 1; ostr_add(q, "[", 1);
+            for (u64 z = k; z < j; z++) {
+                OddRec *o = &q->odd[e[z].rec]; u64 v = o->v0;
+                for (u32 p = 0; p < o->np; p++) {
+                    u32 nv = q->gpn[o->p0 + p]; ostr_add(q, first ? "[" : ",[", first ? 1 : 2); first = 0;
+                    for (u32 t = 0; t < nv; t++) { int w = snprintf(tmp, sizeof tmp, "%s[%lld,%lld]", t ? "," : "", (long long)(q->gv[2 * (v + t)] + e[z].ox), (long long)(q->gv[2 * (v + t) + 1] + e[z].oy)); ostr_add(q, tmp, (u64)w); }
+                    ostr_add(q, "]", 1); v += nv;
+                }
+            }
+            ostr_add(q, "]", 1); r->slen = q->nostr - r->soff;
+        }
+        k = j;
+    }
+    qsort(q->orow, q->norow, sizeof(OddRow), cmp_oddrow_first);
+    for (u64 k = 0; k < q->norow; k++) q->orow[k].cell = cellidx;
+    free(e); free(pb); free(isodd);
+}
 static void task_shidx(void *vp, u64 i, int tid) {
     (void)tid; Ctx *c = vp; Cell *q = &c->cells[i]; int nl = c->nshl;
     q->shc = xcalloc((size_t)nl, sizeof(ShCell));
     if (!q->nsh) return;
+    odd_pack(q, i);
     i64 sum[MAXSHL]; memset(sum, 0, sizeof sum);
     for (u64 k = 0; k < q->nsh; k++) {
         ShRaw *s = &q->sh[k]; ShCell *x = &q->shc[s->li]; int has = (int)x->has_own;
@@ -1147,7 +1363,7 @@ static int cmd_build(int argc, char **argv) {
     int fd = open(in, O_RDONLY); if (fd < 0) die("cannot open %s: %s", in, strerror(errno));
     struct stat sb; if (fstat(fd, &sb)) die("cannot stat %s", in);
     Ctx c; memset(&c, 0, sizeof c); c.n = (u64)sb.st_size; c.layer = layer; c.dtype = dtype;
-    c.nshl = nshl; memcpy(c.shl, shl, sizeof shl);
+    c.nshl = nshl; memcpy(c.shl, shl, sizeof shl); c.want_geo = nshl > 0;
     c.d = mmap(NULL, c.n ? c.n : 1, PROT_READ, MAP_PRIVATE, fd, 0); if (c.d == MAP_FAILED) die("cannot map %s: %s", in, strerror(errno));
     pthread_mutex_init(&c.mu, NULL);
     printf("+-- OASIS -> index (C, hierarchy kept, arrays kept, no merge) --\n| input    : %s (%.1f MB)\n| output   : %s\n| boundary : layer %d/%d\n| threads  : %d\n+--\n", in, c.n / 1e6, out, layer, dtype, jobs); fflush(stdout);
@@ -1188,7 +1404,7 @@ static int cmd_build(int argc, char **argv) {
     }
     double t4 = now(); printf(" [4/5] boxes   %8.2fs   %u cells (%u without content)\n", t4 - t3, c.ncell, c.ncell - nreal); fflush(stdout);
     par_for(c.ncell, task_index, &c);
-    ShHead sh; memset(&sh, 0, sizeof sh); u64 sh_off = 0, sh_bytes = 0; u64 sh_per[MAXSHL]; memset(sh_per, 0, sizeof sh_per); double tsh = 0;
+    ShHead sh; memset(&sh, 0, sizeof sh); u64 sh_off = 0, sh_bytes = 0, odd_rows = 0, odd_str = 0; u64 sh_per[MAXSHL]; memset(sh_per, 0, sizeof sh_per); double tsh = 0;
     if (c.nshl) {
         double ta = now();
         par_for(c.ncell, task_shidx, &c);
@@ -1236,6 +1452,8 @@ static int cmd_build(int argc, char **argv) {
         u64 end = h.off_str + h.len_str; sh_off = (end + 7) & ~7ull;
         sh.off_lay = sh_off + sizeof(ShHead); sh.off_cell = sh.off_lay + 16 * sh.nlayer; sh.off_box = sh.off_cell + sizeof(ShCell) * (u64)c.ncell * sh.nlayer; sh.off_goff = sh.off_box + 32 * sh.nshape;
         sh_bytes = sh.off_goff + 8 * sh.ngoff - end; h.reserved[0] = sh_off;
+        for (u32 k = 0; k < c.ncell; k++) { odd_rows += c.cells[k].norow; odd_str += c.cells[k].nostr; }
+        h.reserved[1] = sh.off_goff + 8 * sh.ngoff; sh_bytes += 16 + sizeof(OddRow) * odd_rows + odd_str;      /* outline rows: count, string bytes, rows, strings */
     }
     wr(f, &h, sizeof h); wr(f, cr, sizeof(CellRec) * (size_t)c.ncell);
     for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].pl, sizeof(Place) * c.cells[k].npl);
@@ -1250,6 +1468,10 @@ static int cmd_build(int argc, char **argv) {
         for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].shc, sizeof(ShCell) * (size_t)sh.nlayer);
         for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].shb, 32 * (size_t)c.cells[k].nsh);
         for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].shgo, 8 * (size_t)c.cells[k].nshgo);
+        wr(f, &odd_rows, 8); wr(f, &odd_str, 8);
+        u64 so = 0;
+        for (u32 k = 0; k < c.ncell; k++) { Cell *q = &c.cells[k]; for (u64 j = 0; j < q->norow; j++) q->orow[j].soff += so; wr(f, q->orow, sizeof(OddRow) * (size_t)q->norow); so += q->nostr; }
+        for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].ostr, (size_t)c.cells[k].nostr);
     }
     if (fclose(f)) die("write failed: %s", strerror(errno));
     double t5 = now(); u64 osz = h.off_str + h.len_str + sh_bytes;
@@ -1645,6 +1867,26 @@ static int cmd_export(int argc, char **argv) {
                 }
             }
             free(dims); sqlite3_finalize(is); sqlite3_finalize(isc); sqlite3_finalize(ie);
+            /* shapes whose box is not their outline, with the outline: the same table as table.py writes */
+            sq(sd, "create table odd(cell int, layer int, dtype int, x0 int, y0 int, x1 int, y1 int, geo text)");
+            if (db.h->reserved[1]) {
+                u64 oo = db.h->reserved[1]; if (oo + 16 > db.n) die("%s is truncated", argv[0]);
+                u64 nrow = *(const u64 *)(db.d + oo), nstr = *(const u64 *)(db.d + oo + 8);
+                if (oo + 16 + sizeof(OddRow) * nrow + nstr > db.n) die("%s is truncated", argv[0]);
+                const OddRow *orow = (const OddRow *)(db.d + oo + 16); const char *ostr = (const char *)(db.d + oo + 16 + sizeof(OddRow) * nrow);
+                sqlite3_stmt *io;
+                if (sqlite3_prepare_v2(sd, "insert into odd values(?,?,?,?,?,?,?,?)", -1, &io, NULL) != SQLITE_OK) die("sqlite: %s", sqlite3_errmsg(sd));
+                for (u64 k = 0; k < nrow; k++) {
+                    const OddRow *r = &orow[k];
+                    if (r->li >= nl || r->soff + r->slen > nstr) die("%s is damaged", argv[0]);
+                    sqlite3_bind_int64(io, 1, (i64)r->cell + 1); sqlite3_bind_int64(io, 2, (i64)db.shlay[2 * r->li]); sqlite3_bind_int64(io, 3, (i64)db.shlay[2 * r->li + 1]);
+                    for (int t = 0; t < 4; t++) sqlite3_bind_int64(io, 4 + t, r->b[t]);
+                    if (r->slen) sqlite3_bind_text(io, 8, ostr + r->soff, (int)r->slen, SQLITE_STATIC); else sqlite3_bind_null(io, 8);
+                    if (sqlite3_step(io) != SQLITE_DONE) die("sqlite: %s", sqlite3_errmsg(sd));
+                    sqlite3_reset(io);
+                }
+                sqlite3_finalize(io);
+            }
             sq(sd, "commit; create index shape_ct on shape(cell, layer, dtype, tile)"); sqlite3_close(sd);
             SBuf lb; memset(&lb, 0, sizeof lb);
             for (u64 l = 0; l < nl; l++) { char t[64]; int n = snprintf(t, sizeof t, "%s%llu/%llu", l ? "," : "", (unsigned long long)db.shlay[2 * l], (unsigned long long)db.shlay[2 * l + 1]); sb_add(&lb, t, (u64)n); lb.n--; }
@@ -1663,6 +1905,7 @@ static int cmd_export(int argc, char **argv) {
 static int cmd_export(int argc, char **argv) { (void)argc; (void)argv; die("this build has no SQLite support: compile with -DWITH_SQLITE and -lsqlite3"); return 2; }
 #endif
 
+#ifndef TABLE_NO_MAIN
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: table build|at|region|flat|shapes|dump|info|export ...\n"); return 2; }
     if (!strcmp(argv[1], "build")) return cmd_build(argc - 2, argv + 2);
@@ -1675,3 +1918,4 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "export")) return cmd_export(argc - 2, argv + 2);
     die("unknown command %s", argv[1]); return 2;
 }
+#endif

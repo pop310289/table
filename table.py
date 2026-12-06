@@ -76,6 +76,7 @@ Limits (each prints a warning and is recorded in meta):
 """
 import argparse
 import collections
+import json
 import os
 import shutil
 import sqlite3
@@ -2575,6 +2576,53 @@ def plist_pts(d, i):
     return pts, i
 
 
+def plist_poly(d, i):
+    """Point list of a polygon -> every vertex [(0,0), ...] (relative to the first point). The two all-manhattan forms leave out the last vertex; it is added here."""
+    t = d[i]
+    pts, i = plist_pts(d, i)
+    out = [(0, 0)] + pts
+    if t < 2 and pts:
+        # last step vertical -> add (0, last y); horizontal -> add (last x, 0), so the edge back to the start is horizontal or vertical as well
+        last_vertical = (len(pts) % 2 == 0) == (t == 0)
+        out.append((0, pts[-1][1]) if last_vertical else (pts[-1][0], 0))
+    return out, i
+
+
+def ctrap_poly(t, w, h):
+    """Vertices of a CTRAPEZOID of type t (relative to the x, y of the record). w, h are the completed width and height. Types 24 and 25 are rectangles: None."""
+    T = {0: ((0, 0), (0, h), (w - h, h), (w, 0)), 1: ((0, 0), (0, h), (w, h), (w - h, 0)), 2: ((0, 0), (h, h), (w, h), (w, 0)), 3: ((h, 0), (0, h), (w, h), (w, 0)),
+         4: ((0, 0), (h, h), (w - h, h), (w, 0)), 5: ((h, 0), (0, h), (w, h), (w - h, 0)), 6: ((0, 0), (h, h), (w, h), (w - h, 0)), 7: ((h, 0), (0, h), (w - h, h), (w, 0)),
+         8: ((0, 0), (0, h), (w, h - w), (w, 0)), 9: ((0, 0), (0, h - w), (w, h), (w, 0)), 10: ((0, 0), (0, h), (w, h), (w, w)), 11: ((0, w), (0, h), (w, h), (w, 0)),
+         12: ((0, 0), (0, h), (w, h - w), (w, w)), 13: ((0, w), (0, h - w), (w, h), (w, 0)), 14: ((0, 0), (0, h - w), (w, h), (w, w)), 15: ((0, w), (0, h), (w, h - w), (w, 0)),
+         16: ((0, 0), (0, w), (w, 0)), 17: ((0, 0), (0, w), (w, w)), 18: ((0, 0), (w, w), (w, 0)), 19: ((0, w), (w, w), (w, 0)),
+         20: ((0, 0), (h, h), (2 * h, 0)), 21: ((0, h), (2 * h, h), (h, 0)), 22: ((0, 0), (0, 2 * w), (w, w)), 23: ((0, w), (w, 2 * w), (w, 0))}
+    return list(T[t]) if t in T else None
+
+
+def trap_poly(vertical, w, h, da, db):
+    """Vertices of a TRAPEZOID (relative to the x, y of the record). da, db are the two signed offsets of the slanted sides."""
+    if vertical:
+        return [(0, max(da, 0)), (0, h + min(db, 0)), (w, h - max(db, 0)), (w, -min(da, 0))]
+    return [(max(da, 0), h), (w + min(db, 0), h), (w - max(db, 0), 0), (-min(da, 0), 0)]
+
+
+def path_rects(pts, hw, es, ee):
+    """A path whose segments are all horizontal or vertical -> one rectangle per segment (relative to the start); None with a slanted segment. Same arithmetic as path_box."""
+    full = [(0, 0)] + list(pts)
+    segs = [(full[k], full[k + 1]) for k in range(len(full) - 1) if full[k] != full[k + 1]]
+    if not segs or any(p[0] != q[0] and p[1] != q[1] for p, q in segs):
+        return None
+    out = []; last = len(segs) - 1
+    for k, (p, q) in enumerate(segs):
+        a = es if k == 0 else hw
+        b = ee if k == last else hw
+        if p[1] == q[1]:
+            out.append((p[0] - a, p[1] - hw, q[0] + b, p[1] + hw) if q[0] > p[0] else (q[0] - b, p[1] - hw, p[0] + a, p[1] + hw))
+        else:
+            out.append((p[0] - hw, p[1] - a, p[0] + hw, q[1] + b) if q[1] > p[1] else (p[0] - hw, q[1] - b, p[0] + hw, p[1] + a))
+    return out
+
+
 def path_box(pts, hw, es, ee):
     """Box of a path relative to its first point. pts = the points after the first; hw = half width; es, ee = extension at the start and end.
     Returns (box, exact). Exact when every segment is horizontal or vertical; with a slanted segment the box of all points is
@@ -2610,10 +2658,11 @@ def path_box(pts, hw, es, ee):
     return (x0, y0, x1, y1), True
 
 
-def scan_shapes(d, want):
+def scan_shapes(d, want, texts=None, odd=None):
     """Decode the whole content of one cell (inflated, known starting state) and collect the box of every shape on the layers in want.
     Returns ({(layer, datatype): array('q') with 4 numbers x0,y0,x1,y1 per box}, number of boxes that are not exact).
-    Kept: rectangles, polygons, paths, trapezoids, circles. Text and XGEOMETRY are not."""
+    Collected: rectangles, polygons, paths, trapezoids, circles. XGEOMETRY is not. With a list in texts, text records are added to it: (string or TEXTSTRING number, layer, type, x, y).
+    With a list in odd, the boxes that come from polygon records, trapezoids or bent paths are noted (the box is not the real outline)."""
     out = {}
     approx = 0
     rel = False
@@ -2621,10 +2670,12 @@ def scan_shapes(d, want):
     gl = gd = None
     gx = gy = gw = gh = 0
     gpl = None           # box of the polygon point list
+    gpoly = None         # vertices of the polygon (kept only when odd is given)
     ppts = None          # path point list
     hw = es = ee = 0
     ctype = 0
     rad = 0
+    tstr = tl = tt = None; tx = ty = 0      # text string (number or the string itself), layer, type and position: each is remembered
     n = len(d)
     i = 0
     while i < n:
@@ -2632,6 +2683,8 @@ def scan_shapes(d, want):
         i += 1
         box = None
         info = 0
+        shape_odd = False      # polygon record or bent path: the box is not its real outline
+        shape_geo = None       # the real outline: vertices of one or more polygons (relative to the x, y of this record); None = only the box
         if rid == 20:
             info = d[i]; i += 1
             if info & 1: gl, i = u(d, i)
@@ -2648,12 +2701,23 @@ def scan_shapes(d, want):
             info = d[i]; i += 1
             if info & 1: gl, i = u(d, i)
             if info & 2: gd, i = u(d, i)
-            if info & 32: gpl, i = plist_bbox(d, i)
+            if info & 32:
+                if odd is None:
+                    gpl, i = plist_bbox(d, i)
+                else:
+                    gpoly, i = plist_poly(d, i)
+                    gpl = (min(q[0] for q in gpoly), min(q[1] for q in gpoly), max(q[0] for q in gpoly), max(q[1] for q in gpoly))
             if info & 16:
                 v, i = sg(d, i); gx = gx + v if rel else v
             if info & 8:
                 v, i = sg(d, i); gy = gy + v if rel else v
             box = gpl
+            if odd is not None and gpoly is not None:
+                # four vertices that are exactly the four corners of the box -> really a rectangle, the box is its outline
+                shape_odd = not (len(gpoly) == 4 and set(gpoly) == {(gpl[0], gpl[1]), (gpl[2], gpl[1]), (gpl[2], gpl[3]), (gpl[0], gpl[3])})
+                shape_geo = [gpoly] if shape_odd else None
+            else:
+                shape_odd = True
         elif rid == 22:
             info = d[i]; i += 1
             if info & 1: gl, i = u(d, i)
@@ -2676,6 +2740,10 @@ def scan_shapes(d, want):
                 v, i = sg(d, i); gy = gy + v if rel else v
             if (gl, gd) in want and ppts is not None:
                 box, exact = path_box(ppts, hw, es, ee)
+                shape_odd = len(ppts) > 1
+                if shape_odd and odd is not None:
+                    rs = path_rects(ppts, hw, es, ee)        # one rectangle per segment; none with a slanted segment (only the box is left)
+                    shape_geo = [[(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])] for r in rs] if rs else None
                 if not exact:
                     approx += 1
         elif 23 <= rid <= 26:
@@ -2685,8 +2753,10 @@ def scan_shapes(d, want):
             if rid == 26 and info & 128: ctype, i = u(d, i)
             if info & 64: gw, i = u(d, i)
             if info & 32: gh, i = u(d, i)
-            if rid == 23: _, i = u(d, i); _, i = u(d, i)
-            elif rid != 26: _, i = u(d, i)
+            tda = tdb = 0
+            if rid == 23: tda, i = sg(d, i); tdb, i = sg(d, i)
+            elif rid == 24: tda, i = sg(d, i)
+            elif rid == 25: tdb, i = sg(d, i)
             if info & 16:
                 v, i = sg(d, i); gx = gx + v if rel else v
             if info & 8:
@@ -2697,6 +2767,10 @@ def scan_shapes(d, want):
                 elif ctype in (22, 23): gh = 2 * gw
                 else: gh = gw
             box = (0, 0, gw, gh)
+            if odd is not None:
+                pg = ctrap_poly(ctype, gw, gh) if rid == 26 else trap_poly(bool(info & 128), gw, gh, tda, tdb)
+                if pg and not (len(set(pg)) == 4 and set(pg) == {(0, 0), (gw, 0), (gw, gh), (0, gh)}):
+                    shape_odd = True; shape_geo = [pg]        # trapezoid, triangle: the box is not the outline
         elif rid == 27:
             info = d[i]; i += 1
             if info & 1: gl, i = u(d, i)
@@ -2728,16 +2802,29 @@ def scan_shapes(d, want):
         elif rid == 19:
             info = d[i]; i += 1
             if info & 64:
-                if info & 32: _, i = u(d, i)
-                else: _, i = st(d, i)
-            if info & 1: _, i = u(d, i)
-            if info & 2: _, i = u(d, i)
-            if info & 16: _, i = sg(d, i)
-            if info & 8: _, i = sg(d, i)
+                if info & 32: tstr, i = u(d, i)
+                else:
+                    tstr, i = st(d, i)
+                    tstr = tstr.decode('latin1')
+            if info & 1: tl, i = u(d, i)
+            if info & 2: tt, i = u(d, i)
+            if info & 16:
+                v, i = sg(d, i); tx = tx + v if rel else v
+            if info & 8:
+                v, i = sg(d, i); ty = ty + v if rel else v
+            spec = None
             if info & 4:
                 spec, i = rep(d, i)
-                if spec is not None:
+                if spec is None:
+                    spec = cur_rep
+                else:
                     cur_rep = spec
+            if texts is not None:
+                if spec is None:
+                    texts.append((tstr, tl, tt, tx, ty))
+                else:
+                    ex, ey = rep_xy(spec, tx, ty)
+                    texts.extend((tstr, tl, tt, ex[k], ey[k]) for k in range(len(ex)))
             continue
         elif rid == 33:
             info = d[i]; i += 1
@@ -2780,6 +2867,11 @@ def scan_shapes(d, want):
         arr = out.get((gl, gd))
         if arr is None:
             arr = out[(gl, gd)] = array('q')
+        if odd is not None and shape_odd:
+            # one entry per element: (layer, datatype, index of the box on this layer, real outline = [[vertices...]...] in cell coordinates, or None)
+            ox, oy = ([gx], [gy]) if spec is None else rep_xy(spec, gx, gy)
+            for q in range(len(ox)):
+                odd.append((gl, gd, len(arr) // 4 + q, None if shape_geo is None else [[(vx + ox[q], vy + oy[q]) for vx, vy in pg] for pg in shape_geo]))
         if spec is None:
             arr.extend((gx + box[0], gy + box[1], gx + box[2], gy + box[3]))
         else:
@@ -2808,12 +2900,32 @@ def job_shapes(args):
         os.remove(part_path)
     c = sqlite3.connect(part_path)
     c.executescript('pragma journal_mode=off; pragma synchronous=off; pragma page_size=65536; pragma cache_size=-200000;'
-                    'create table shape(id integer primary key, cell int, layer int, dtype int, x0 int, y0 int, x1 int, y1 int, tile int);')
+                    'create table shape(id integer primary key, cell int, layer int, dtype int, x0 int, y0 int, x1 int, y1 int, tile int);'
+                    'create table odd(cell int, layer int, dtype int, x0 int, y0 int, x1 int, y1 int, geo text);')      # shapes whose box is not their outline (polygons, bent paths, trapezoids); geo = the real outline: vertices of one or more polygons (JSON, cell coordinates), empty = only known that the box is not exact
     res = []
     approx = 0
     for cellid, segs in lst:
-        got, ap = scan_shapes(b''.join(load(s) for s in segs), want)
+        odd = []
+        got, ap = scan_shapes(b''.join(load(s) for s in segs), want, None, odd)
         approx += ap
+        oddq = set((l, dt, q) for l, dt, q, geo in odd)
+        plain = {}       # on layers with such shapes: the boxes of the plain rectangles. A shape with a plain rectangle on exactly the same box is not recorded (together they are that box)
+        for l, dt in set(k[:2] for k in oddq):
+            arr = got[(l, dt)]
+            plain[(l, dt)] = set(tuple(arr[4 * k:4 * k + 4]) for k in range(len(arr) // 4) if (l, dt, k) not in oddq)
+        merged = collections.OrderedDict()      # several such shapes with the same box become one entry
+        for l, dt, q, geo in odd:
+            arr = got[(l, dt)]
+            bx = tuple(arr[4 * q:4 * q + 4])
+            if bx in plain[(l, dt)]:
+                continue
+            key = (l, dt) + bx
+            if key in merged and (merged[key] is None or geo is None):
+                merged[key] = None
+            else:
+                merged[key] = merged.get(key, []) + [[list(v) for v in pg] for pg in geo] if geo is not None else None
+        for key, geo in merged.items():
+            c.execute('insert into odd values(?,?,?,?,?,?,?,?)', (cellid,) + key + (None if geo is None else json.dumps(geo, separators=(',', ':')),))
         for (l, dt), arr in sorted(got.items()):
             T, ox, oy, ext = shape_tiles(arr)
             n = len(arr) // 4
@@ -2969,24 +3081,30 @@ def shape_layers(dbpath):
     return parse_layers(r[0])
 
 
-def hshapes(dbpath, x0, y0, x1, y1, layer, um=False):
+def hshapes(dbpath, x0, y0, x1, y1, layer, um=False, local=False, keep=None):
     """Every shape of one layer that touches the rectangle (x0,y0)-(x1,y1). Yields (box in top coordinates, name of the cell holding the shape, instance path of that cell).
-    Shapes of the top cell itself have an empty path."""
-    db, meta, cellrow = _hopen(dbpath)
+    Shapes of the top cell itself have an empty path. With local=True two more items follow: the box of the shape in its own cell, and the placement (x, y, orientation) of that cell in the top (None for the top itself).
+    With a dict in keep, opened files and loaded tables stay in it for the next call (no reopening when many queries follow); call hshapes_close(keep) when done."""
     l, dt = layer
-    if (l, dt) not in shape_layers(dbpath):
-        db.close()
-        raise ValueError('layer %d/%d was not stored; this file has %s' % (l, dt, meta.get('shapes')))
+    st = keep.get((dbpath, l, dt)) if keep is not None else None
+    if st is None:
+        db, meta, cellrow = _hopen(dbpath)
+        if (l, dt) not in shape_layers(dbpath):
+            db.close()
+            raise ValueError('layer %d/%d was not stored; this file has %s' % (l, dt, meta.get('shapes')))
+        scell = {r[0]: r[1:] for r in db.execute('select cell, tile, ox, oy, part from shapecell where layer=? and dtype=?', (l, dt))}
+        sext = {r[0]: r[1:] for r in db.execute('select cell, x0, y0, x1, y1, margin from shapeext where layer=? and dtype=?', (l, dt))}
+        sfiles = dict(db.execute('select id, file from shapeparts'))
+        fetch, close = _place_fetch(dbpath, db, meta)
+        st = (meta, cellrow, scell, sext, sfiles, fetch, close, {})
+        if keep is not None:
+            keep[(dbpath, l, dt)] = st
+    meta, cellrow, scell, sext, sfiles, fetch, close, sconn = st
     if um:
         g = meta['grid_per_um']
         x0, y0, x1, y1 = round(x0 * g), round(y0 * g), round(x1 * g), round(y1 * g)
     x0, x1 = min(x0, x1), max(x0, x1)
     y0, y1 = min(y0, y1), max(y0, y1)
-    scell = {r[0]: r[1:] for r in db.execute('select cell, tile, ox, oy, part from shapecell where layer=? and dtype=?', (l, dt))}
-    sext = {r[0]: r[1:] for r in db.execute('select cell, x0, y0, x1, y1, margin from shapeext where layer=? and dtype=?', (l, dt))}
-    sfiles = dict(db.execute('select id, file from shapeparts'))
-    fetch, close = _place_fetch(dbpath, db, meta)
-    sconn = {}
     q = 'select child, x, y, ori, name from place where parent=:p %s and x0<=:X1 and x1>=:X0 and y0<=:Y1 and y1>=:Y0'
     qs = 'select x0, y0, x1, y1 from shape where cell=:c and layer=:l and dtype=:d %s and x0<=:X1 and x1>=:X0 and y0<=:Y1 and y1>=:Y0'
 
@@ -3010,7 +3128,10 @@ def hshapes(dbpath, x0, y0, x1, y1, layer, um=False):
             cname = cellrow[cell][0]
             path = '/'.join(names)
             for bx in c.execute(sql, prm):
-                yield (bx if tr is None else box_fwd(bx, tr[0], tr[1], tr[2])), cname, path
+                if local:      # two more items: the box of the shape in its own cell, and the placement of this cell in the top (None = the top itself)
+                    yield (bx if tr is None else box_fwd(bx, tr[0], tr[1], tr[2])), cname, path, bx, tr
+                else:
+                    yield (bx if tr is None else box_fwd(bx, tr[0], tr[1], tr[2])), cname, path
         se = sext.get(cell)
         if se is None or not cellrow[cell][1] or depth >= 64:
             return
@@ -3036,9 +3157,18 @@ def hshapes(dbpath, x0, y0, x1, y1, layer, um=False):
     try:
         yield from rec(meta['top_id'], (x0, y0, x1, y1), None, [], 0)
     finally:
-        for c in sconn.values():
+        if keep is None:
+            for c in sconn.values():
+                c.close()
+            close()
+
+
+def hshapes_close(keep):
+    for st in keep.values():
+        for c in st[7].values():
             c.close()
-        close()
+        st[6]()
+    keep.clear()
 
 
 def main(argv=None):
