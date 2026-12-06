@@ -1122,14 +1122,14 @@ static int cmd_build(int argc, char **argv) {
     const char *in = NULL, *out = NULL, *top = NULL; int layer = 108, dtype = 0, jobs = 0;
     u64 shl[MAXSHL][2]; int nshl = 0; memset(shl, 0, sizeof shl);
     for (int k = 0; k < argc; k++) {
-        if (!strcmp(argv[k], "--boundary") && k + 1 < argc) { char *e; layer = (int)strtol(argv[++k], &e, 10); dtype = 0; if (*e == '/') dtype = (int)strtol(e + 1, &e, 10); if (*e) die("--boundary must look like 108/0"); }
+        if (!strcmp(argv[k], "--boundary") && k + 1 < argc) { char *e; layer = (int)strtol(argv[++k], &e, 10); dtype = 0; if (*e == '/' || *e == '.') dtype = (int)strtol(e + 1, &e, 10); if (*e) die("--boundary must look like 108/0"); }
         else if (!strcmp(argv[k], "--jobs") && k + 1 < argc) jobs = atoi(argv[++k]);
         else if (!strcmp(argv[k], "--top") && k + 1 < argc) top = argv[++k];
         else if (!strcmp(argv[k], "--shapes") && k + 1 < argc) {
             const char *t = argv[++k];
             while (*t) {
                 char *e; if (*t < '0' || *t > '9') die("--shapes must look like 68/20,69/20");
-                u64 l = strtoull(t, &e, 10), d = 0; if (*e == '/') { if (e[1] < '0' || e[1] > '9') die("--shapes must look like 68/20,69/20"); d = strtoull(e + 1, &e, 10); }
+                u64 l = strtoull(t, &e, 10), d = 0; if (*e == '/' || *e == '.') { if (e[1] < '0' || e[1] > '9') die("--shapes must look like 68/20,69/20"); d = strtoull(e + 1, &e, 10); }
                 if (*e && *e != ',') die("--shapes must look like 68/20,69/20");
                 int dup = 0; for (int j = 0; j < nshl; j++) if (shl[j][0] == l && shl[j][1] == d) dup = 1;
                 if (!dup) { if (nshl == MAXSHL) die("--shapes takes at most %d layers", MAXSHL); shl[nshl][0] = l; shl[nshl][1] = d; nshl++; }
@@ -1441,7 +1441,7 @@ static int cmd_shapes(int argc, char **argv) {
     if (!db.sh) die("%s has no shapes: build it with --shapes LAYER/DATATYPE", path);
     u64 li = 0;
     if (lay) {
-        char *e; u64 l = strtoull(lay, &e, 10), d = 0; if (*e == '/') d = strtoull(e + 1, &e, 10);
+        char *e; u64 l = strtoull(lay, &e, 10), d = 0; if (*e == '/' || *e == '.') d = strtoull(e + 1, &e, 10);
         if (*e || lay[0] < '0' || lay[0] > '9') die("--layer must look like 68/20");
         for (li = 0; li < db.sh->nlayer; li++) if (db.shlay[2 * li] == l && db.shlay[2 * li + 1] == d) break;
         if (li == db.sh->nlayer) die("layer %llu/%llu was not stored in %s", (unsigned long long)l, (unsigned long long)d, path);

@@ -2529,9 +2529,9 @@ def parse_layers(text):
     """'68/20,69/20' -> [(68, 20), (69, 20)]. Digits only; a missing datatype means 0."""
     out = []
     for part in text.split(','):
-        l, _, dt = part.strip().partition('/')
+        l, sep, dt = part.strip().replace('.', '/', 1).partition('/')      # 32.50 and 32/50 mean the same
         ok = lambda v: bool(v) and all(ch in '0123456789' for ch in v)
-        if not ok(l) or (dt and not ok(dt)):
+        if not ok(l) or (sep and not ok(dt)):
             raise ValueError('a layer must look like 68/20 (layer/datatype, digits only); got %r' % part)
         if (int(l), int(dt or 0)) not in out:
             out.append((int(l), int(dt or 0)))
@@ -3110,7 +3110,7 @@ def main(argv=None):
         else:
             ui.out(' verdict: OK up to %d processes; beyond that the largest piece is the floor.' % n)
     elif a.cmd == 'build':
-        l, _, dt = a.boundary.partition('/')
+        l, _, dt = a.boundary.replace('.', '/', 1).partition('/')
         digits = lambda v: bool(v) and all(ch in '0123456789' for ch in v)      # str.isascii needs Python 3.7
         if not digits(l) or (dt and not digits(dt)):
             ap.error('--boundary must look like 108/0 (layer/datatype, digits only); got %r' % a.boundary)
