@@ -6776,7 +6776,7 @@ cat > "$1/verify.py" <<'__TABLE_SH_END_OF_VERIFY_PY__'
 #!/usr/bin/env python3
 """Three fixed checks on a layout, each with a written rule and a one-line verdict. Standard library only.
 
-    verify.py overlap LAYOUT --boundary L/D [--parent CELL] [--out REPORT]
+    verify.py overlap LAYOUT --boundary 100.0 [--parent CELL] [--out REPORT]
         Do two placed cells overlap inside one parent?  PASS = 0 overlapping pairs.
     verify.py connect LAYOUT --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ...
                       [--label L/T=METAL ...] [--def DESIGN.def [--def-scale N]] [--labels POINTS.tsv [--labels-scale N]]
@@ -6881,7 +6881,7 @@ def as_oas(path, work):
 def layer(text, what):
     m = re.match(r'^(\d+)[/.](\d+)$', text)
     if not m:
-        raise CannotJudge('%s must be LAYER/DATATYPE, two whole numbers' % what)
+        raise CannotJudge('%s must look like 100.0' % what)
     return int(m.group(1)), int(m.group(2))
 
 
@@ -6964,12 +6964,12 @@ def overlap(a):
         without_b = c.execute('select count(distinct p.child) from place p join cell c on c.id = p.child where p.parent = ? and c.box_src != 1', (pid,)).fetchone()[0]
         placed = c.execute('select count(*) from place p join cell c on c.id = p.child where p.parent = ? and c.box_src = 1', (pid,)).fetchone()[0]
         if not with_b:
-            raise CannotJudge('no cell placed in %s has a shape on layer %d/%d: is --boundary the cell outline layer of this technology?' % (parent, boundary[0], boundary[1]))
+            raise CannotJudge('no cell placed in %s has a shape on layer %d.%d: is --boundary the cell outline layer of this technology?' % (parent, boundary[0], boundary[1]))
         pairs = overlapping_pairs(c.execute(OVERLAP_ROWS, (pid,)).fetchall())
         c.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    lines = ['%s overlap: %d overlapping pairs among %d placements in %s (boundary %d/%d; engine %s)'
+    lines = ['%s overlap: %d overlapping pairs among %d placements in %s (boundary %d.%d; engine %s)'
              % ('PASS' if not pairs else 'FAIL', len(pairs), placed, parent, boundary[0], boundary[1], how),
              'rule: no two placed cells with a boundary shape may overlap; cells without a boundary shape are not compared',
              'cell types compared: %d; left out because they have no boundary shape: %d' % (with_b, without_b)]
@@ -7193,12 +7193,13 @@ After the layout is changed all three run again, not only the one that failed.
 ## (1) Do placed cells overlap
 
 ```sh
-python3 $V overlap LAYOUT --boundary LAYER/DATATYPE [--parent CELL] [--out REPORT]
+python3 $V overlap LAYOUT --boundary 100.0 [--parent CELL] [--out REPORT]
 ```
 
 - Rule: under one parent (the top cell unless --parent is given), two cells that have a boundary shape must not overlap with area.
   Sharing an edge is fine.
-- `--boundary` must be the layer that holds the outline of a cell in your technology: the one where every standard cell has exactly
+- `--boundary` is LAYER.DATATYPE (`100.0` above is only an example; `100/0` is read the same way). It must be the layer that holds
+  the outline of a cell in your technology: the one where every standard cell has exactly
   one rectangle (look it up in the layer map of the technology; it is not the same number everywhere). With the wrong layer nothing
   can be compared and the result is 2, never a pass.
 - Cells without a boundary shape (vias, a block of power routing) are not compared; the third line of the report says how many
@@ -7266,8 +7267,8 @@ MANIFEST='table.py 155818 6a99aa2c730458559cfb14dc03a7218e80a522cfb87a28ec5430a0
 table.c 125877 5426d0e3779497adb4f933b631bfb384dcaee2e3e5eb1a24942d75a7dc4de6da
 check.py 40192 e1c2e7b6519b6aab182d9d4c10ff8d91844bb21bdffc409044694221b9c5de79
 check.c 43067 b877bda5cc6170562ff2bf2282fedf8128c4523182ae1763eb237631ddcd674c
-verify.py 20120 2dfe46990a4212506a021e7c22b1d63ed866707ffb05dc34e29041644b60d8d6
-SKILL.md 5884 80df5c8135ec0525203888d1b90776d15fcaafa37c6c97292d63947ec11967d7'
+verify.py 20101 21bd20dae30b8953c9de8672e45c4211d301309bc7f0af0cb8a49e56efc309ca
+SKILL.md 5964 c062e1f9f7d70875c6835c1b1c19e0cd322d35754ba7736f60b0010a8fb40451'
 
 if [ "${LIST:-0}" = 1 ]; then
   printf '%s\n' "$MANIFEST"; exit 0
