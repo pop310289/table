@@ -17,7 +17,8 @@
  *   table info  OUT.odb
  *   table export OUT.odb OUT.db           convert to SQLite (same tables as table.py --merge, so its "at"
  *                                         can query it and SQL works). Arrays are expanded to one row per element here.
- *                                         Needs -DWITH_SQLITE.
+ *                                         Shapes stored with --shapes are exported too (OUT.db.shapes/s_000.db plus the
+ *                                         summary tables), so table.py shapes reads the result. Needs -DWITH_SQLITE.
  *
  * How it works:
  *   1 scan    walk the top level once and record every piece of every cell (a compressed block or an uncompressed
@@ -1509,6 +1510,7 @@ static int cmd_info(int argc, char **argv) {
 /* ---------- convert to SQLite (same tables as table.py in merge mode) ---------- */
 #ifdef WITH_SQLITE
 static void sq(sqlite3 *d, const char *sql) { char *e = NULL; if (sqlite3_exec(d, sql, NULL, NULL, &e) != SQLITE_OK) die("sqlite: %s", e ? e : "?"); }
+static int cmp_i64(const void *a, const void *b) { i64 x = *(const i64 *)a, y = *(const i64 *)b; return x < y ? -1 : x > y ? 1 : 0; }
 typedef struct { i64 dim; u32 child; } DimC;
 static int cmp_dim(const void *a, const void *b) { i64 x = ((const DimC *)a)->dim, y = ((const DimC *)b)->dim; return x < y ? -1 : x > y ? 1 : 0; }
 static int cmd_export(int argc, char **argv) {
@@ -1588,6 +1590,70 @@ static int cmd_export(int argc, char **argv) {
     char *m = sqlite3_mprintf("insert into meta values('mode','hier'),('top',%Q),('top_id',%lld),('grid_per_um',%.17g),('boundary','%lld/%lld'),('cells',%lld),('placements',%lld),('flat_instances',%lld),('source','table export'),('warnings','')",
                               db.str + db.cell[h->top].name, (long long)h->top + 1, h->unit, (long long)h->layer, (long long)h->dtype, (long long)nc, (long long)rows, (long long)h->nflat);
     sq(d, m); sqlite3_free(m);
+    /* shapes: the same tables and the same tile rule as the Python tool, so its "shapes" command reads this output too.
+       The boxes go to OUT.db.shapes/s_000.db; shapecell, shapeext, shapeparts and three meta rows go to OUT.db. */
+    u64 nshape = 0;
+    {
+        size_t pl = strlen(argv[1]); char *dir = xmalloc(pl + 32), *fn = xmalloc(pl + 64);
+        snprintf(dir, pl + 32, "%s.shapes", argv[1]);
+        for (int k = 0; k < 1024; k++) { snprintf(fn, pl + 64, "%s/s_%03d.db", dir, k); if (remove(fn) && k > 16) break; }      /* files of an earlier export */
+        rmdir(dir);
+        if (db.sh) {
+            const ShHead *sh = db.sh; u64 nl = sh->nlayer;
+            if (mkdir(dir, 0777) && errno != EEXIST) die("cannot create %s: %s", dir, strerror(errno));
+            snprintf(fn, pl + 64, "%s/s_000.db", dir);
+            sqlite3 *sd; if (sqlite3_open(fn, &sd) != SQLITE_OK) die("cannot create %s", fn);
+            sq(sd, "pragma journal_mode=off; pragma synchronous=off; pragma page_size=65536; pragma cache_size=-200000;"
+                   "create table shape(id integer primary key, cell int, layer int, dtype int, x0 int, y0 int, x1 int, y1 int, tile int); begin");
+            sq(d, "create table shapecell(cell int, layer int, dtype int, n int, x0 int, y0 int, x1 int, y1 int, tile int, ox int, oy int, part int, primary key(cell, layer, dtype)) without rowid;"
+                  "create table shapeext(cell int, layer int, dtype int, x0 int, y0 int, x1 int, y1 int, margin int, primary key(cell, layer, dtype)) without rowid;"
+                  "create table shapeparts(id integer primary key, file text); insert into shapeparts values(0, 's_000.db'); begin");
+            sqlite3_stmt *is, *isc, *ie;
+            if (sqlite3_prepare_v2(sd, "insert into shape(cell,layer,dtype,x0,y0,x1,y1,tile) values(?,?,?,?,?,?,?,?)", -1, &is, NULL) != SQLITE_OK) die("sqlite: %s", sqlite3_errmsg(sd));
+            if (sqlite3_prepare_v2(d, "insert into shapecell values(?,?,?,?,?,?,?,?,?,?,?,0)", -1, &isc, NULL) != SQLITE_OK) die("sqlite: %s", sqlite3_errmsg(d));
+            if (sqlite3_prepare_v2(d, "insert into shapeext values(?,?,?,?,?,?,?,?)", -1, &ie, NULL) != SQLITE_OK) die("sqlite: %s", sqlite3_errmsg(d));
+            i64 *dims = NULL; u64 cdims = 0;
+            for (u64 k = 0; k < nc; k++) for (u64 l = 0; l < nl; l++) {
+                const ShCell *x = &db.shc[k * nl + l]; i64 L = (i64)db.shlay[2 * l], D = (i64)db.shlay[2 * l + 1];
+                if (x->has_sub) {
+                    sqlite3_bind_int64(ie, 1, (i64)k + 1); sqlite3_bind_int64(ie, 2, L); sqlite3_bind_int64(ie, 3, D);
+                    for (int q = 0; q < 4; q++) sqlite3_bind_int64(ie, 4 + q, x->sub[q]);
+                    sqlite3_bind_int64(ie, 8, x->margin);
+                    if (sqlite3_step(ie) != SQLITE_DONE) die("sqlite: %s", sqlite3_errmsg(d));
+                    sqlite3_reset(ie);
+                }
+                if (!x->n) continue;
+                const i64 *bx = db.shbox + 4 * x->s0;
+                if (x->n > cdims) { cdims = x->n + x->n / 2 + 16; dims = xrealloc(dims, cdims * 8); }
+                for (u64 q = 0; q < x->n; q++) { i64 w = bx[4 * q + 2] - bx[4 * q], hh = bx[4 * q + 3] - bx[4 * q + 1]; dims[q] = w > hh ? w : hh; }
+                qsort(dims, x->n, sizeof(i64), cmp_i64);
+                u64 at = x->n * 99 / 100; if (at > x->n - 1) at = x->n - 1;
+                i64 T = dims[at] > 1 ? dims[at] : 1, ew = x->own[2] - x->own[0], eh = x->own[3] - x->own[1], lim = ((ew > eh ? ew : eh) >> 22) + 1;      /* tile = side of the 99th percentile shape; its number must fit in 24 bits */
+                if (T < lim) T = lim;
+                sqlite3_bind_int64(isc, 1, (i64)k + 1); sqlite3_bind_int64(isc, 2, L); sqlite3_bind_int64(isc, 3, D); sqlite3_bind_int64(isc, 4, (i64)x->n);
+                for (int q = 0; q < 4; q++) sqlite3_bind_int64(isc, 5 + q, x->own[q]);
+                sqlite3_bind_int64(isc, 9, T); sqlite3_bind_int64(isc, 10, x->own[0]); sqlite3_bind_int64(isc, 11, x->own[1]);
+                if (sqlite3_step(isc) != SQLITE_DONE) die("sqlite: %s", sqlite3_errmsg(d));
+                sqlite3_reset(isc);
+                sqlite3_bind_int64(is, 1, (i64)k + 1); sqlite3_bind_int64(is, 2, L); sqlite3_bind_int64(is, 3, D);
+                for (u64 q = 0; q < x->n; q++) {
+                    const i64 *b = bx + 4 * q; i64 w = b[2] - b[0], hh = b[3] - b[1];
+                    for (int t = 0; t < 4; t++) sqlite3_bind_int64(is, 4 + t, b[t]);
+                    if ((w > hh ? w : hh) > T) sqlite3_bind_null(is, 8); else sqlite3_bind_int64(is, 8, ((b[0] - x->own[0]) / T) * 16777216 + (b[1] - x->own[1]) / T);
+                    if (sqlite3_step(is) != SQLITE_DONE) die("sqlite: %s", sqlite3_errmsg(sd));
+                    sqlite3_reset(is); nshape++;
+                }
+            }
+            free(dims); sqlite3_finalize(is); sqlite3_finalize(isc); sqlite3_finalize(ie);
+            sq(sd, "commit; create index shape_ct on shape(cell, layer, dtype, tile)"); sqlite3_close(sd);
+            SBuf lb; memset(&lb, 0, sizeof lb);
+            for (u64 l = 0; l < nl; l++) { char t[64]; int n = snprintf(t, sizeof t, "%s%llu/%llu", l ? "," : "", (unsigned long long)db.shlay[2 * l], (unsigned long long)db.shlay[2 * l + 1]); sb_add(&lb, t, (u64)n); lb.n--; }
+            char *q = sqlite3_mprintf("commit; insert into meta values('shapes',%Q),('shapes_count',%lld),('shapes_approx',%lld)", lb.s ? lb.s : "", (long long)nshape, (long long)sh->approx);
+            sq(d, q); sqlite3_free(q); free(lb.s);
+            printf("exported %llu shape boxes to %s\n", (unsigned long long)nshape, fn);
+        }
+        free(dir); free(fn);
+    }
     sqlite3_close(d);
     struct stat sb; stat(argv[1], &sb);
     printf("exported %llu cells, %llu placement rows to %s (%.1f MB): rows %.2fs, index %.2fs, total %.2fs\n", (unsigned long long)nc, (unsigned long long)rows, argv[1], sb.st_size / 1e6, t1 - t0, t2 - t1, now() - t0);
