@@ -1,21 +1,22 @@
 #!/bin/sh
-# table.sh - one file that carries table.py, table.c, check.py and check.c.
+# table.sh - one file that carries table.py, table.c, check.py, check.c, verify.py and SKILL.md.
+#            verify.py gives a PASS / FAIL verdict with the other four; SKILL.md says how and when to use it.
 #
-#   sh table.sh [DIR]             write the four files into DIR (default: ./table-tools), check them, compile "table" and "check"
+#   sh table.sh [DIR]             write the files into DIR (default: ./table-tools), check them, compile "table" and "check"
 #   sh table.sh --no-build [DIR]  only write and check the files
 #   sh table.sh --list            names, sizes and checksums of the files inside
 #   sh table.sh --help
 #
 # Needs: sh. For the compiled programs: a C compiler (cc, gcc or clang); zlib and SQLite development files are used when present.
 # Without a compiler the two Python programs still work (python3, standard library only).
-# Running it again overwrites the four files and the two programs in DIR and touches nothing else.
+# Running it again overwrites these files and the two programs in DIR and touches nothing else.
 set -eu
 BUILD=1; DIR=
 for a in "$@"; do
   case "$a" in
     --no-build) BUILD=0 ;;
     --list) LIST=1 ;;
-    --help|-h) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --help|-h) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "table.sh: unknown option $a" >&2; exit 2 ;;
     *) if [ -n "$DIR" ]; then echo "table.sh: give one folder" >&2; exit 2; fi; DIR=$a ;;
   esac
@@ -6771,11 +6772,509 @@ int main(int argc, char **argv) {
     return (shown_short || shown_open) ? 1 : 0;
 }
 __TABLE_SH_END_OF_CHECK_C__
+cat > "$1/verify.py" <<'__TABLE_SH_END_OF_VERIFY_PY__'
+#!/usr/bin/env python3
+"""Three fixed checks on a layout, each with a written rule and a one-line verdict. Standard library only.
+
+    verify.py overlap LAYOUT --boundary L/D [--parent CELL] [--out REPORT]
+        Do two placed cells overlap inside one parent?  PASS = 0 overlapping pairs.
+    verify.py connect LAYOUT --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ...
+                      [--label L/T=METAL ...] [--def DESIGN.def [--def-scale N]] [--labels POINTS.tsv [--labels-scale N]]
+                      [--label-depth N] [--box] [--out REPORT]
+        Do the names on the metal agree with the metal?  PASS = 0 short, 0 open, 0 floating label.
+        With --def every routing point of every net in the DEF becomes a label (the DEF is the reference).
+    verify.py drcdiff BASE.lyrdb NEW.lyrdb [--allow RULE ...] [--out REPORT]
+        Did a change add violations?  PASS = no violation in NEW that is not in BASE (rules given with --allow are ignored).
+    verify.py points DESIGN.def OUT.tsv
+        Only write the routing points of a DEF as a label file (METAL x y NAME).
+
+The first line of the output (and of REPORT) is "PASS ..." or "FAIL ...". Exit code: 0 pass, 1 fail, 2 could not judge.
+A check that cannot run never passes: wrong boundary layer, no labels, an unreadable file all end with exit code 2.
+
+The programs table.c / check.c next to this file are compiled on first use (cc, into --work or ~/.cache/layout-verify);
+without a compiler table.py / check.py are used instead (same result, much slower). Set LAYOUT_VERIFY_NO_CC=1 to force that.
+A .gds file is converted first with KLayout (klayout on PATH, or $KLAYOUT); without it, give a file already in the other format.
+"""
+import argparse
+import collections
+import hashlib
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# run by KLayout (-b -r) to write a GDS file in the other format, nothing changed
+TO_OAS = """import pya
+ly = pya.Layout(); ly.read(src)
+o = pya.SaveLayoutOptions(); o.format = 'OASIS'; o.oasis_strict_mode = True; o.oasis_write_cblocks = True; o.oasis_compression_level = 2
+ly.write(out, o)
+"""
+
+
+class CannotJudge(Exception):
+    pass
+
+
+def run(cmd):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+
+
+def work_dir(given):
+    d = given or os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache'), 'layout-verify')
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def compiled(name, work, flags=(), libs=('-lz', '-lpthread')):
+    """Path of the compiled program, or None when there is no compiler or it does not build here."""
+    if os.environ.get('LAYOUT_VERIFY_NO_CC'):
+        return None
+    cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+    if not cc:
+        return None
+    h = hashlib.md5()
+    for f in ('table.c', 'check.c'):
+        with open(os.path.join(HERE, f), 'rb') as fh:
+            h.update(fh.read())
+    h.update(repr((name, flags, libs)).encode())
+    exe = os.path.join(work, '%s-%s' % (name.replace('.c', ''), h.hexdigest()[:12]))
+    if os.path.isfile(exe):
+        return exe
+    for attempt in (list(flags) + ['-o', exe + '.tmp', os.path.join(HERE, name)] + list(libs),
+                    ['-DNO_ZLIB'] + list(flags) + ['-o', exe + '.tmp', os.path.join(HERE, name)] + [x for x in libs if x != '-lz']):
+        r = run([cc, '-O2'] + attempt)
+        if r.returncode == 0:
+            os.replace(exe + '.tmp', exe)
+            return exe
+    return None
+
+
+def as_oas(path, work):
+    """The layout in the format the programs read. A .gds file is converted with KLayout."""
+    if not os.path.isfile(path):
+        raise CannotJudge('no such file: %s' % path)
+    low = path.lower()
+    if not (low.endswith('.gds') or low.endswith('.gds.gz') or low.endswith('.gdsii')):
+        return path
+    k = os.environ.get('KLAYOUT') or shutil.which('klayout')
+    if not k and os.path.isfile('/Applications/KLayout/klayout.app/Contents/MacOS/klayout'):
+        k = '/Applications/KLayout/klayout.app/Contents/MacOS/klayout'
+    if not k:
+        raise CannotJudge('%s is a GDS file and KLayout was not found to convert it (set KLAYOUT, or give a file already converted)' % path)
+    st = os.stat(path)
+    out = os.path.join(work, 'conv-%s.oas' % hashlib.md5(('%s|%d|%d' % (os.path.abspath(path), st.st_size, int(st.st_mtime))).encode()).hexdigest()[:16])
+    if not os.path.isfile(out):
+        script = os.path.join(work, 'to_oas.py')
+        with open(script, 'w') as f:
+            f.write(TO_OAS)
+        r = run([k, '-b', '-r', script, '-rd', 'src=' + path, '-rd', 'out=' + out + '.tmp'])
+        if r.returncode != 0 or not os.path.isfile(out + '.tmp'):
+            raise CannotJudge('KLayout could not convert %s: %s' % (path, (r.stderr or r.stdout).strip()[-300:]))
+        os.replace(out + '.tmp', out)
+    return out
+
+
+def layer(text, what):
+    m = re.match(r'^(\d+)[/.](\d+)$', text)
+    if not m:
+        raise CannotJudge('%s must look like 100/0' % what)
+    return int(m.group(1)), int(m.group(2))
+
+
+# ---------- overlap ----------
+OVERLAP_ROWS = """select c.name, p.x, p.y, ifnull(p.name, ''), p.x0, p.y0, p.x1, p.y1 from place p join cell c on c.id = p.child
+                  where p.parent = ? and c.box_src = 1"""
+
+
+def overlapping_pairs(rows):
+    """Pairs of placement boxes that overlap with area. rows = (cell, x, y, name, x0, y0, x1, y1).
+    The boxes go into a grid whose cell is twice the median box, so each box sits in a few grid cells and only meets its neighbours;
+    the few boxes much larger than that are compared with everything."""
+    if not rows:
+        return []
+    dims = sorted(max(r[6] - r[4], r[7] - r[5]) for r in rows)
+    T = max(1, 2 * dims[len(dims) // 2])
+    grid = collections.defaultdict(list); big = []
+    for i, r in enumerate(rows):
+        if (r[6] // T - r[4] // T + 1) * (r[7] // T - r[5] // T + 1) > 64:
+            big.append(i)
+            continue
+        for gx in range(r[4] // T, r[6] // T + 1):
+            for gy in range(r[5] // T, r[7] // T + 1):
+                grid[(gx, gy)].append(i)
+    hit = lambda a, b: a[4] < b[6] and b[4] < a[6] and a[5] < b[7] and b[5] < a[7]
+    found = set()
+    for members in grid.values():
+        for k, i in enumerate(members):
+            for j in members[k + 1:]:
+                if hit(rows[i], rows[j]):
+                    found.add((i, j) if i < j else (j, i))
+    for i in big:
+        for j in range(len(rows)):
+            if j != i and hit(rows[i], rows[j]):
+                found.add((i, j) if i < j else (j, i))
+    out = []
+    for i, j in found:
+        a, b = sorted((rows[i], rows[j]), key=lambda r: (r[1], r[2], r[0], r[3]))
+        out.append((min(min(a[6], b[6]) - max(a[4], b[4]), min(a[7], b[7]) - max(a[5], b[5])),) + a[:4] + b[:4]
+                   + (max(a[4], b[4]), max(a[5], b[5]), min(a[6], b[6]), min(a[7], b[7])))
+    return sorted(out, key=lambda p: p[1:])
+
+
+def build_db(oas, boundary, work):
+    """Placement tables in SQLite. Returns (path, how it was built)."""
+    tmp = tempfile.mkdtemp(prefix='ov-', dir=work)
+    db = os.path.join(tmp, 'p.db')
+    exe = compiled('table.c', work, ('-DWITH_SQLITE',), ('-lz', '-lpthread', '-lsqlite3'))
+    if exe:
+        odb = os.path.join(tmp, 'p.odb')
+        r = run([exe, 'build', oas, odb, '--boundary', '%d/%d' % boundary])
+        if r.returncode == 0:
+            r = run([exe, 'export', odb, db])
+        if r.returncode != 0:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise CannotJudge('could not read %s: %s' % (oas, (r.stderr or r.stdout).strip()[-300:]))
+        return db, tmp, 'C'
+    sys.path.insert(0, HERE)
+    try:
+        import table
+        table.hbuild(oas, db, boundary=boundary, quiet=True)
+    except (Exception, SystemExit) as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise CannotJudge('could not read %s: %s' % (oas, str(e)[-300:]))
+    return db, tmp, 'Python'
+
+
+def overlap(a):
+    work = work_dir(a.work); boundary = layer(a.boundary, '--boundary')
+    db, tmp, how = build_db(as_oas(a.layout, work), boundary, work)
+    try:
+        c = sqlite3.connect(db)
+        meta = dict(c.execute('select key, value from meta'))
+        parent = a.parent or meta['top']
+        row = c.execute('select id from cell where name = ?', (parent,)).fetchone()
+        if not row:
+            raise CannotJudge('no cell named %s in %s' % (parent, a.layout))
+        pid = row[0]
+        with_b, without_b = c.execute('select count(distinct p.child), 0 from place p join cell c on c.id = p.child where p.parent = ? and c.box_src = 1', (pid,)).fetchone()
+        without_b = c.execute('select count(distinct p.child) from place p join cell c on c.id = p.child where p.parent = ? and c.box_src != 1', (pid,)).fetchone()[0]
+        placed = c.execute('select count(*) from place p join cell c on c.id = p.child where p.parent = ? and c.box_src = 1', (pid,)).fetchone()[0]
+        if not with_b:
+            raise CannotJudge('no cell placed in %s has a shape on layer %d/%d: is --boundary the cell outline layer of this technology?' % (parent, boundary[0], boundary[1]))
+        pairs = overlapping_pairs(c.execute(OVERLAP_ROWS, (pid,)).fetchall())
+        c.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    lines = ['%s overlap: %d overlapping pairs among %d placements in %s (boundary %d/%d; engine %s)'
+             % ('PASS' if not pairs else 'FAIL', len(pairs), placed, parent, boundary[0], boundary[1], how),
+             'rule: no two placed cells with a boundary shape may overlap; cells without a boundary shape are not compared',
+             'cell types compared: %d; left out because they have no boundary shape: %d' % (with_b, without_b)]
+    if pairs:
+        lines.append('depth\tcell_a\tx_a\ty_a\tname_a\tcell_b\tx_b\ty_b\tname_b\tx0\ty0\tx1\ty1')
+        lines += ['\t'.join(str(v) for v in p) for p in pairs[:a.limit]]
+        if len(pairs) > a.limit:
+            lines.append('... %d more pairs not listed' % (len(pairs) - a.limit))
+    return (0 if not pairs else 1), lines
+
+
+# ---------- connect ----------
+def def_points(path):
+    """Yield (layer name, x, y, net) for every point the routing of a signal net names: both ends of each wire piece and each via."""
+    try:
+        with open(path, errors='replace') as f:
+            t = f.read()
+    except OSError as e:
+        raise CannotJudge('cannot read %s: %s' % (path, e))
+    if '\nNETS ' not in t or '\nEND NETS' not in t:
+        raise CannotJudge('%s has no NETS section' % path)
+    body = t[t.index('\nNETS '):t.index('\nEND NETS')]
+    for st in body.split(';')[1:]:
+        m = re.match(r'\s*-\s+(\S+)', st)
+        if not m:
+            continue
+        name = m.group(1).replace('\\', ''); seen = set()
+        for piece in re.split(r'\+\s*(?:ROUTED|FIXED|COVER)|\bNEW\b', st)[1:]:
+            tok = piece.split()
+            if not tok:
+                continue
+            lay = tok[0]; px = py = None
+            for xs, ys in re.findall(r'\(\s*(\S+)\s+(\S+)(?:\s+\S+)?\s*\)', piece.split('RECT')[0]):
+                try:
+                    px = px if xs == '*' else int(xs); py = py if ys == '*' else int(ys)
+                except ValueError:
+                    continue
+                if px is None or py is None or (lay, px, py) in seen:
+                    continue
+                seen.add((lay, px, py))
+                yield lay, px, py, name
+
+
+def write_points(def_path, out, metals=None):
+    n = skipped = 0; nets = set()
+    with open(out, 'w') as f:
+        for lay, x, y, name in def_points(def_path):
+            if metals is not None and lay not in metals:
+                skipped += 1
+                continue
+            f.write('%s\t%d\t%d\t%s\n' % (lay, x, y, name)); n += 1; nets.add(name)
+    return n, len(nets), skipped
+
+
+def connect(a):
+    work = work_dir(a.work)
+    if not a.metal:
+        raise CannotJudge('give at least one --metal NAME=L/D')
+    metals = [m.partition('=')[0] for m in a.metal]
+    oas = as_oas(a.layout, work)
+    args = [oas]
+    for m in a.metal: args += ['--metal', m]
+    for v in a.via: args += ['--via', v]
+    for lb in a.label: args += ['--label', lb]
+    if a.label_depth is not None: args += ['--label-depth', str(a.label_depth)]
+    if not a.box: args.append('--exact')
+    tmp = tempfile.mkdtemp(prefix='cn-', dir=work); notes = []
+    try:
+        if a.defs:
+            pts = os.path.join(tmp, 'def_points.tsv')
+            n, nets, skipped = write_points(a.defs, pts, set(metals))
+            if not n:
+                raise CannotJudge('%s gave no routing point on the metals %s: do the layer names of the DEF match the --metal names?' % (a.defs, ', '.join(metals)))
+            notes.append('reference: %d routing points of %d nets from %s%s' % (n, nets, os.path.basename(a.defs), '; %d points on layers not given were left out' % skipped if skipped else ''))
+            args += ['--labels', pts, '--labels-scale', str(a.def_scale)]
+        if a.labels:
+            if a.defs:
+                raise CannotJudge('give --def or --labels, not both')
+            args += ['--labels', a.labels, '--labels-scale', str(a.labels_scale)]
+        exe = compiled('check.c', work)
+        cmd = [exe] + args if exe else [sys.executable, os.path.join(HERE, 'check.py'), 'check'] + args
+        r = run(cmd)
+        if r.returncode not in (0, 1):
+            raise CannotJudge('the check did not run: %s' % (r.stderr or r.stdout).strip()[-400:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out = r.stdout.splitlines()
+    head = next((l for l in out if l.startswith('top cell')), None); summ = next((l for l in out if l.startswith('summary:')), None)
+    m = re.match(r'summary: (\d+) short, (\d+) open, (\d+) floating label', summ or '')
+    g = re.search(r'groups with a label: (\d+)', head or '')
+    if not m or not g:
+        raise CannotJudge('could not read the result of the check')
+    short, opens, floats = (int(v) for v in m.groups()); labelled = int(g.group(1))
+    if labelled + floats == 0:
+        raise CannotJudge('no label was found, so there is nothing to compare: give --label, --labels or --def')
+    ok = short == 0 and opens == 0 and floats == 0
+    lines = ['%s connect: %d short, %d open, %d floating label; %d labelled groups (%s; engine %s)'
+             % ('PASS' if ok else 'FAIL', short, opens, floats, labelled, 'boxes only' if a.box else 'real outlines', 'C' if exe else 'Python'),
+             'rule: same layer = overlap or a shared piece of edge; via = overlap with area with the metal below and above; short = two names on one group; open = one name on two groups'] + notes + [head]
+    # group numbers differ between the two engines, so they are left out of the report
+    bad = [re.sub(r'^SHORT group \d+\s+', 'SHORT ', re.sub(r'^(OPEN  \S+ is on \d+ separate groups).*$', r'\1', l)) for l in out if l.startswith(('SHORT', 'OPEN', 'FLOAT', '!'))]
+    lines += bad[:a.limit]
+    if len(bad) > a.limit:
+        lines.append('... %d more lines not listed' % (len(bad) - a.limit))
+    if a.box:
+        lines.append('note: with --box polygons, trapezoids and bent paths are their box; shorts reported through them may be false')
+    return (0 if ok else 1), lines
+
+
+# ---------- drcdiff ----------
+def lyrdb_items(path):
+    try:
+        with open(path, errors='replace') as f:
+            t = f.read()
+    except OSError as e:
+        raise CannotJudge('cannot read %s: %s' % (path, e))
+    if '<report-database>' not in t and '<items>' not in t:
+        raise CannotJudge('%s is not a KLayout report database' % path)
+    out = collections.Counter()
+    for m in re.finditer(r'<item>(.*?)</item>', t, flags=re.S):
+        b = m.group(1)
+        cat = re.search(r"<category>'?([^<']*)'?</category>", b); cell = re.search(r'<cell>([^<]*)</cell>', b)
+        out[((cat.group(1) if cat else '?').split(' : ')[0].strip() or '?', cell.group(1) if cell else '?', tuple(re.findall(r'<value>([^<]*)</value>', b)))] += 1
+    return out
+
+
+def drcdiff(a):
+    base, new = lyrdb_items(a.base), lyrdb_items(a.new)
+    allow = set(a.allow)
+    added = new - base; gone = base - new
+    counted = collections.Counter(); allowed = 0
+    for (cat, cell, vals), n in added.items():
+        if cat in allow:
+            allowed += n
+        else:
+            counted[cat] += n
+    nadd = sum(counted.values())
+    lines = ['%s drcdiff: %d new violations (base %d, new %d, gone %d%s)' % ('PASS' if not nadd else 'FAIL', nadd, sum(base.values()), sum(new.values()), sum(gone.values()),
+                                                                             ', %d new ones on allowed rules' % allowed if allow else ''),
+             'rule: no violation may be in the new report that is not in the base report (same rule, cell and coordinates)']
+    if counted:
+        lines.append('new, by rule: ' + ', '.join('%s %d' % kv for kv in counted.most_common()))
+        shown = 0
+        for (cat, cell, vals), n in sorted(added.items()):
+            if cat in allow:
+                continue
+            if shown == a.limit:
+                lines.append('... more not listed'); break
+            lines.append('%s\t%s\t%s' % (cat, cell, ' '.join(vals)[:160])); shown += 1
+    if gone:
+        g = collections.Counter()
+        for (cat, cell, vals), n in gone.items(): g[cat] += n
+        lines.append('gone, by rule: ' + ', '.join('%s %d' % kv for kv in g.most_common()))
+    return (0 if not nadd else 1), lines
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    sub = ap.add_subparsers(dest='cmd'); sub.required = True
+    p = sub.add_parser('overlap'); p.add_argument('layout'); p.add_argument('--boundary', required=True); p.add_argument('--parent')
+    p = sub.add_parser('connect'); p.add_argument('layout')
+    p.add_argument('--metal', action='append', default=[]); p.add_argument('--via', action='append', default=[]); p.add_argument('--label', action='append', default=[])
+    p.add_argument('--def', dest='defs'); p.add_argument('--def-scale', type=int, default=1, help='layout units per DEF unit')
+    p.add_argument('--labels'); p.add_argument('--labels-scale', type=int, default=1); p.add_argument('--label-depth', type=int)
+    p.add_argument('--box', action='store_true', help='treat every shape as its box (not recommended)')
+    p = sub.add_parser('drcdiff'); p.add_argument('base'); p.add_argument('new'); p.add_argument('--allow', action='append', default=[])
+    p = sub.add_parser('points'); p.add_argument('defs'); p.add_argument('out_tsv')
+    for q in sub.choices.values():
+        q.add_argument('--out', help='also write the report to this file'); q.add_argument('--work', help='folder for compiled programs and temporary files')
+        q.add_argument('--limit', type=int, default=50, help='how many findings to list')
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == 'points':
+            n, nets, _ = write_points(a.defs, a.out_tsv)
+            code, lines = (0, ['PASS points: %d routing points of %d nets written to %s' % (n, nets, a.out_tsv)]) if n else (2, ['FAIL points: no routing point found in %s' % a.defs])
+        else:
+            code, lines = {'overlap': overlap, 'connect': connect, 'drcdiff': drcdiff}[a.cmd](a)
+    except CannotJudge as e:
+        code, lines = 2, ['FAIL %s: could not judge: %s' % (a.cmd, e)]
+    except Exception as e:      # a crash must never look like a verdict
+        code, lines = 2, ['FAIL %s: could not judge: internal error: %s: %s' % (a.cmd, type(e).__name__, e)]
+    text = '\n'.join(lines) + '\n'
+    if a.out:
+        try:
+            with open(a.out, 'w') as f:
+                f.write(text)
+        except OSError as e:      # a verdict nobody can read back is not a verdict
+            code = 2; text = 'FAIL %s: could not judge: cannot write the report %s: %s\n' % (a.cmd, a.out, e) + text
+    sys.stdout.write(text)
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+__TABLE_SH_END_OF_VERIFY_PY__
+cat > "$1/SKILL.md" <<'__TABLE_SH_END_OF_SKILL_MD__'
+---
+name: layout-verify
+description: Three fixed screens for a layout sign-off flow, each with a written rule, a one-line PASS / FAIL and an exit code - (1) do placed cells overlap inside one parent (before DRC), (2) does the metal agree with the names on it - 0 short, 0 open, 0 floating label, with labels from the layout, a text file or a DEF (before LVS, or when there is no LVS tool), (3) did a change add violations between two KLayout DRC reports. For the judge of a verification stage; not a full DRC or LVS. Use for "do any cells overlap", "check for opens and shorts", "does the layout match the DEF", "did DRC get worse", "check-drc / check-lvs stage".
+---
+# layout-verify: three screens for a sign-off flow
+
+For the judge of a verification stage: each command reads files, applies a fixed rule and prints `PASS ...` or `FAIL ...` on its
+first line. The judge reads that line and the exit code, never an agent's summary.
+
+    V=<this folder>/verify.py
+
+| exit code | meaning |
+|---|---|
+| 0 | pass |
+| 1 | fail (the report lists the findings) |
+| 2 | **no verdict**: wrong boundary layer, no labels to compare, unreadable file, report could not be written. 2 is not a pass |
+
+## Where they sit in a flow
+
+    layout -> (1) overlap -> run DRC -> (3) drcdiff -> (2) connect -> run LVS -> check LVS
+
+(1) and (2) take about a second each and stop obvious mistakes before the expensive tools run; (3) is the rule of a check-DRC stage.
+After the layout is changed all three run again, not only the one that failed.
+
+## (1) Do placed cells overlap
+
+```sh
+python3 $V overlap LAYOUT --boundary 100/0 [--parent CELL] [--out REPORT]
+```
+
+- Rule: under one parent (the top cell unless --parent is given), two cells that have a boundary shape must not overlap with area.
+  Sharing an edge is fine.
+- `--boundary` must be the layer that holds the outline of a cell in this technology, the one where every standard cell has exactly
+  one rectangle: ASAP7 `100/0`, sky130 `81/4`. With the wrong layer nothing can be compared and the result is 2, never a pass.
+  (sky130 `235/4` is wrong: standard cells have no shape there.)
+- Cells without a boundary shape (vias, a block of power routing) are not compared; the third line of the report says how many
+  cell types were left out.
+
+## (2) Does the metal agree with the names
+
+```sh
+python3 $V connect LAYOUT --metal M1=19/0 --metal M2=20/0 --via V1=21/0:M1:M2 \
+        --def DESIGN.def --def-scale 4 [--out REPORT]
+```
+
+Labels (which point should belong to which net) come from one of three places; the first two can be mixed with the third:
+
+| source | option | when |
+|---|---|---|
+| routing in a DEF | `--def FILE --def-scale N` | after place and route: both ends of every wire piece and every via of every net become labels, so the DEF is the reference. N = layout units per DEF unit (4 for an ASAP7 GDS) |
+| text file | `--labels FILE [--labels-scale N]` | your own points, one per line: `METAL<tab>x<tab>y<tab>NAME` |
+| texts in the layout | `--label 68/5=M1 [--label-depth N]` | the layout has pin texts. Names in deeper cells repeat, so usually add `--label-depth 0` or `1` |
+
+- Rule: on one metal layer, shapes that overlap or share a piece of edge are connected (one corner point is not enough); a via must
+  overlap the metal below and above with area. Short = two names on one group, open = one name on two groups, floating = a label on
+  no shape of its layer. All three must be 0.
+- Layer names in the DEF must be the names given with `--metal` (`M1`, `M2`, ...); points on other layers are left out and counted
+  in the report, and when none match the result is 2.
+- Real outlines (polygons, trapezoids, bent paths) are used by default. `--box` treats every shape as its box and reports false
+  shorts; use it only to reproduce an old result.
+- It only tells what is joined and what is apart. It does not recognise devices and does not compare netlists. Do not add the layers
+  below the first metal (contacts, diffusion): through the transistors everything becomes one group.
+
+Only convert a DEF to a label file: `python3 $V points DESIGN.def OUT.tsv`
+
+## (3) Did a change add DRC violations
+
+```sh
+python3 $V drcdiff BASE.lyrdb NEW.lyrdb [--allow RULE ...] [--out REPORT]
+```
+
+- Rule: a violation that is in NEW and not in BASE (same rule, cell and coordinates) is new; 0 new ones is a pass. Rules given with
+  `--allow` are not counted.
+- Why the difference and not the total: the base often has violations of its own (rules of the deck that do not fit the flow). What
+  matters is what this change added.
+- Both reports must come from the same deck with the same options.
+
+## Input formats and speed
+
+- A `.gds` layout is converted first with KLayout (it must be on PATH, or set `KLAYOUT`); the converted file is kept in the work
+  folder for the next run. Other layouts are read directly.
+- On first use `table.c` and `check.c` next to `verify.py` are compiled (into `--work` or `~/.cache/layout-verify`). Without a
+  compiler `table.py` and `check.py` are used: same result, much slower (a CPU block with 270 thousand placements and 1.7 million
+  shapes: about 1 second in C, about 5 minutes in Python). The first line of every report says which was used.
+- The four programs also work on their own: `table.*` builds placement tables and answers queries, `check.*` is the connectivity
+  check (`check.py` also has `trace` to follow one net and `--why A B` to show how two names are joined).
+
+## What it was checked against
+
+| case | result |
+|---|---|
+| a RISC-V CPU block in ASAP7, as routed | (1) 0 pairs; (2) against 386,805 points of its DEF: 0 short, 0 open, 0 floating, one group for each of 20,567 nets |
+| the same block with five cells moved on purpose | (1) 7 pairs, each with one of the five cells; (3) 94 new violations, all next to those cells |
+| the same block with one via removed and one bridge added | (2) exactly 1 open and 1 short, at the two places changed |
+| C against Python | 1,500 reports on random layouts, two memory blocks, the whole CPU block: the same group for group |
+
+## Limits
+
+- Not DRC: no width or spacing rules. Not LVS: no devices. It stops what is plainly placed wrong or plainly connected wrong.
+- Power nets are not in the NETS section of a DEF, so `--def` does not check them; use texts in the layout or list points yourself.
+- Slanted paths are their box; polygons that cross themselves are not supported; at most 16 layers.
+__TABLE_SH_END_OF_SKILL_MD__
 }
 MANIFEST='table.py 155818 6a99aa2c730458559cfb14dc03a7218e80a522cfb87a28ec5430a0dfdc9ac309
 table.c 125877 5426d0e3779497adb4f933b631bfb384dcaee2e3e5eb1a24942d75a7dc4de6da
 check.py 40192 e1c2e7b6519b6aab182d9d4c10ff8d91844bb21bdffc409044694221b9c5de79
-check.c 43067 b877bda5cc6170562ff2bf2282fedf8128c4523182ae1763eb237631ddcd674c'
+check.c 43067 b877bda5cc6170562ff2bf2282fedf8128c4523182ae1763eb237631ddcd674c
+verify.py 20099 a3926d7379eb302443dfb9fa6a8573d0f10c45004698cb4eae940491790b0032
+SKILL.md 6436 a5124c73a907a2a7b3f874fdfb4abe604ffeda754111e2f2a3834db921e381d8'
 
 if [ "${LIST:-0}" = 1 ]; then
   printf '%s\n' "$MANIFEST"; exit 0
@@ -6798,6 +7297,7 @@ if [ -z "$CC" ]; then
   echo "no C compiler found: use the Python programs"
   echo "  python3 $DIR/table.py --help"
   echo "  python3 $DIR/check.py --help"
+  echo "  python3 $DIR/verify.py overlap|connect|drcdiff ...      verdicts for a flow; read $DIR/SKILL.md"
   exit 0
 fi
 build() {  # build OUT SOURCE : try the fullest variant first
@@ -6818,3 +7318,4 @@ echo "ready in $DIR:"
 echo "  $DIR/table build LAYOUT OUT.odb [--shapes 68/20,69/20]      then: at / region / flat / shapes / export"
 echo "  $DIR/check LAYOUT --metal M1=68/20 --metal M2=69/20 --via VIA1=68/44:M1:M2 --label 68/5=M1 --exact"
 echo "  python3 $DIR/table.py --help      python3 $DIR/check.py --help"
+echo "  python3 $DIR/verify.py overlap|connect|drcdiff ...      verdicts for a flow; read $DIR/SKILL.md"
