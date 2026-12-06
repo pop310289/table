@@ -7,6 +7,12 @@
  *
  *   table build LAYOUT.oas OUT.odb [--boundary 108/0] [--jobs N] [--top NAME]
  *   table at    OUT.odb X Y [--um]        which cell is at this coordinate (same output as: table.py at --plain)
+ *   table region OUT.odb X0 Y0 X1 Y1 [--um] [--leaf] [--count] [--limit N]    what touches this rectangle
+ *   table flat  OUT.odb [--count] [--limit N]                                every lowest-level instance, box in top coordinates
+ *   table build LAYOUT.oas OUT.odb --shapes 68/20,69/20                      also store one box per shape on these layers (16 at most)
+ *   table shapes OUT.odb X0 Y0 X1 Y1 [--layer 68/20] [--um] [--count] [--limit N]   shapes of one layer touching this rectangle
+ *                                         (same output as: table.py shapes). Only boxes are stored, not vertices; for a path with a
+ *                                         slanted segment the box is an outer bound.
  *   table dump  OUT.odb                   every cell box and every placement (arrays expanded; for checking)
  *   table info  OUT.odb
  *   table export OUT.odb OUT.db           convert to SQLite (same tables as table.py --merge, so its "at"
@@ -357,6 +363,13 @@ static void par_for(u64 n, TaskFn fn, void *ctx) {
 typedef struct { u32 child; u8 ori; u8 pad[3]; u32 name; u32 rep; i64 x, y; } Place;   /* 32 bytes. rep, name: 0 = none, otherwise index + 1 */
 typedef struct { u64 nx, ny; i64 ax, ay, bx, by; } RepRec;                              /* 48 bytes */
 typedef struct { int kind; u64 off, clen, ulen; } Seg;                                  /* kind 0 uncompressed, 1 compressed block */
+/* shapes: one box per shape on the layers given with --shapes */
+#define MAXSHL 16
+typedef struct { i64 b[4]; u32 li, pad; } ShRaw;
+/* per (cell, layer): n boxes starting at s0; the first nbig are larger than 4 tiles, the rest are sorted by the bucket of their lower-left corner.
+   own = box of the cell's own shapes; sub = own plus everything below; margin = how far a child's sub box sticks out of the child's cell box. */
+typedef struct { u64 s0, n, nbig, goff; i64 ox, oy, tile; i64 own[4], sub[4], margin; u32 gnx, gny, has_own, has_sub; } ShCell;
+typedef struct { u64 nlayer, nshape, ngoff, approx, off_lay, off_cell, off_box, off_goff; } ShHead;
 typedef struct { int kind; u64 ref; char *s; u64 n; } NameVal;                          /* instance name: 1 PROPSTRING reference, 2 string */
 typedef struct {
     int key_kind; u64 key_ref; char *name;     /* CELL record: 1 by reference number, 2 by name. name = the final name */
@@ -372,6 +385,7 @@ typedef struct {
     i64 ext[4]; int src;
     /* index */
     i64 gx0, gy0, tile; u32 gnx, gny; u64 *goff; u32 *gent; u64 ngent; u32 *big; u64 nbig;
+    ShRaw *sh; u64 nsh, csh, approx; ShCell *shc; i64 *shb; u64 *shgo; u64 nshgo;
     int state;
 } Cell;
 typedef struct { const u8 *s; u64 n; } Str;
@@ -383,6 +397,7 @@ typedef struct {
     Str *propstr; u64 npropstr;
     u8 *prop_target; u64 nprop_target;  /* is this PROPNAME reference S_GDS_PROPERTY */
     int layer, dtype;
+    int nshl; u64 shl[MAXSHL][2];
     u32 *byref; u64 nbyref;             /* CELLNAME reference number -> cell index */
     u32 *hash; u64 hmask;               /* name -> cell index */
     u8 **keep; u32 nkeep, ckeep;        /* inflated name-table buffers; strings point into them, so they must stay alive */
@@ -571,6 +586,68 @@ static inline void box_add(int *has, i64 *b, i64 x0, i64 y0, i64 x1, i64 y1) {
     if (!*has) { b[0] = x0; b[1] = y0; b[2] = x1; b[3] = y1; *has = 1; }
     else { if (x0 < b[0]) b[0] = x0; if (y0 < b[1]) b[1] = y0; if (x1 > b[2]) b[2] = x1; if (y1 > b[3]) b[3] = y1; }
 }
+static inline int sh_li(const Ctx *c, u64 gl, u64 gd) { for (int k = 0; k < c->nshl; k++) if (c->shl[k][0] == gl && c->shl[k][1] == gd) return k; return -1; }
+static inline void sh_push(Cell *q, int li, i64 x0, i64 y0, i64 x1, i64 y1) {
+    if (q->nsh == q->csh) { q->csh = q->csh ? q->csh * 2 : 64; q->sh = xrealloc(q->sh, sizeof(ShRaw) * q->csh); }
+    ShRaw *s = &q->sh[q->nsh++]; s->b[0] = x0; s->b[1] = y0; s->b[2] = x1; s->b[3] = y1; s->li = (u32)li; s->pad = 0;
+}
+/* b = box relative to the record's x, y; rp = repetition or NULL */
+static void sh_emit(Cell *q, int li, const i64 *b, i64 gx, i64 gy, const Rep *rp) {
+    if (!rp || rp->kind == 0) { sh_push(q, li, gx + b[0], gy + b[1], gx + b[2], gy + b[3]); return; }
+    if (rp->kind == 1) {
+        for (u64 j = 0; j < rp->ny; j++) for (u64 i = 0; i < rp->nx; i++) {
+            i64 x = gx + (i64)i * rp->ax + (i64)j * rp->bx, y = gy + (i64)i * rp->ay + (i64)j * rp->by;
+            sh_push(q, li, x + b[0], y + b[1], x + b[2], y + b[3]);
+        }
+    } else for (u64 k = 0; k < rp->n; k++) sh_push(q, li, gx + rp->xs[k] + b[0], gy + rp->ys[k] + b[1], gx + rp->xs[k] + b[2], gy + rp->ys[k] + b[3]);
+}
+/* point list -> the points themselves (relative to the first point, which is not stored) */
+static void rd_plist_pts(R *r, i64 **px, i64 **py, u64 *pn, u64 *pcap) {
+    u64 t = ru(r), n = ru(r); i64 x = 0, y = 0;
+    if (n > (u64)(r->e - r->p)) trunc_err();
+    if (n > *pcap) { *pcap = n + 16; *px = xrealloc(*px, *pcap * 8); *py = xrealloc(*py, *pcap * 8); }
+    *pn = n;
+    if (t < 2) {
+        int horiz = (t == 0);
+        for (u64 k = 0; k < n; k++) { i64 v = rs(r); if (horiz) x += v; else y += v; horiz = !horiz; (*px)[k] = x; (*py)[k] = y; }
+    } else if (t < 4) {
+        for (u64 k = 0; k < n; k++) {
+            u64 v = ru(r); int d; i64 m;
+            if (t == 2) { d = v & 3; m = (i64)(v >> 2); } else { d = v & 7; m = (i64)(v >> 3); }
+            x += DIRX[d] * m; y += DIRY[d] * m; (*px)[k] = x; (*py)[k] = y;
+        }
+    } else if (t < 6) {
+        i64 ddx = 0, ddy = 0;
+        for (u64 k = 0; k < n; k++) {
+            i64 dx, dy; gdelta(r, &dx, &dy);
+            if (t == 5) { ddx += dx; ddy += dy; dx = ddx; dy = ddy; }
+            x += dx; y += dy; (*px)[k] = x; (*py)[k] = y;
+        }
+    } else die("point list type %llu", (unsigned long long)t);
+}
+/* box of a path relative to its first point. hw = half width, es / ee = extension at the start / end.
+   Returns 1 when exact (every segment horizontal or vertical); with a slanted segment the box is an outer bound and 0 is returned. */
+static int path_box(const i64 *px, const i64 *py, u64 n, i64 hw, i64 es, i64 ee, i64 *o) {
+    u64 nseg = 0; int slant = 0; i64 qx = 0, qy = 0;
+    for (u64 k = 0; k < n; k++) { if (px[k] != qx || py[k] != qy) { nseg++; if (px[k] != qx && py[k] != qy) slant = 1; } qx = px[k]; qy = py[k]; }
+    if (!nseg) { o[0] = -(hw > es ? hw : es); o[1] = -hw; o[2] = hw > ee ? hw : ee; o[3] = hw; return 1; }
+    if (slant) {
+        i64 m = es > ee ? es : ee; if (m < 0) m = 0; m += 3 * hw;    /* a slanted end reaches (extension + half width); the tip of a corner at multiples of 45 degrees reaches about 2.6 half widths */
+        i64 x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        for (u64 k = 0; k < n; k++) { if (px[k] < x0) x0 = px[k]; if (px[k] > x1) x1 = px[k]; if (py[k] < y0) y0 = py[k]; if (py[k] > y1) y1 = py[k]; }
+        o[0] = x0 - m; o[1] = y0 - m; o[2] = x1 + m; o[3] = y1 + m; return 0;
+    }
+    int has = 0; u64 si = 0; qx = qy = 0;
+    for (u64 k = 0; k < n; k++) {
+        i64 x = px[k], y = py[k];
+        if (x == qx && y == qy) continue;
+        i64 a = si == 0 ? es : hw, b = si == nseg - 1 ? ee : hw;     /* an inner corner is a square joint: each segment reaches half a width further */
+        if (y == qy) { if (x > qx) box_add(&has, o, qx - a, qy - hw, x + b, qy + hw); else box_add(&has, o, x - b, qy - hw, qx + a, qy + hw); }
+        else { if (y > qy) box_add(&has, o, qx - hw, qy - a, qx + hw, y + b); else box_add(&has, o, qx - hw, y - b, qx + hw, qy + a); }
+        si++; qx = x; qy = y;
+    }
+    return 1;
+}
 static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
     R r = {buf, buf + n};
     int cell_kind = -1; u64 cell_ref = 0; u32 cell_str_i = 0;   /* cell of the current placement: -1 unset, 0 reference number, 1 string */
@@ -581,6 +658,7 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
     u64 last_a = 0, last_b = 0; int have_last = 0;
     u64 gl = (u64)-1, gd = (u64)-1; i64 gx = 0, gy = 0, gw = 0, gh = 0, tx = 0, ty = 0; i64 gpl[4] = {0, 0, 0, 0}; int have_gpl = 0;
     u64 L = (u64)c->layer, Dt = (u64)c->dtype;
+    i64 hw = 0, es = 0, ee = 0, rad = 0; u64 ctype = 0; i64 *ptx = NULL, *pty = NULL; u64 pn = 0, pcap = 0; int have_pts = 0;
     while (r.p < r.e) {
         u8 rid = rb(&r);
         if (rid == 17 || rid == 18) {
@@ -666,6 +744,7 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
             int hasrep = 0;
             if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
             box_add(&q->has_ab, q->ab, gx, gy, gx + gw, gy + gh);
+            if (c->nshl) { int li = sh_li(c, gl, gd); if (li >= 0) { i64 b[4] = {0, 0, gw, gh}; sh_emit(q, li, b, gx, gy, hasrep ? &cur : NULL); } }
             if (gl == L && gd == Dt) {
                 if (hasrep) box_add(&q->has_bb, q->bb, gx + cur.lx0, gy + cur.ly0, gx + cur.lx1 + gw, gy + cur.ly1 + gh);
                 else box_add(&q->has_bb, q->bb, gx, gy, gx + gw, gy + gh);
@@ -680,6 +759,7 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
             if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
             if (have_gpl) {
                 box_add(&q->has_ab, q->ab, gx + gpl[0], gy + gpl[1], gx + gpl[2], gy + gpl[3]);
+                if (c->nshl) { int li = sh_li(c, gl, gd); if (li >= 0) sh_emit(q, li, gpl, gx, gy, hasrep ? &cur : NULL); }
                 if (gl == L && gd == Dt) {
                     if (hasrep) box_add(&q->has_bb, q->bb, gx + cur.lx0 + gpl[0], gy + cur.ly0 + gpl[1], gx + cur.lx1 + gpl[2], gy + cur.ly1 + gpl[3]);
                     else box_add(&q->has_bb, q->bb, gx + gpl[0], gy + gpl[1], gx + gpl[2], gy + gpl[3]);
@@ -688,25 +768,38 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
         } else if (rid == 22) {
             u8 info = rb(&r); i64 b[4];
             if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
-            if (info & 64) ru(&r);
-            if (info & 128) { u8 e = rb(&r); if ((e & 12) == 12) ru(&r); if ((e & 3) == 3) ru(&r); }
-            if (info & 32) rd_plist(&r, b);
+            if (info & 64) hw = (i64)ru(&r);
+            if (info & 128) {
+                u8 e = rb(&r); int ss = (e >> 2) & 3, se = e & 3;
+                if (ss == 1) es = 0; else if (ss == 2) es = hw; else if (ss == 3) es = rs(&r);
+                if (se == 1) ee = 0; else if (se == 2) ee = hw; else if (se == 3) ee = rs(&r);
+            }
+            if (info & 32) { rd_plist_pts(&r, &ptx, &pty, &pn, &pcap); have_pts = 1; }
             if (info & 16) { i64 v = rs(&r); gx = rel ? gx + v : v; }
             if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
-            if (info & 4) rd_rep(&r, &cur, 0);
+            int hasrep = 0;
+            if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
+            if (c->nshl && have_pts) { int li = sh_li(c, gl, gd); if (li >= 0) { if (!path_box(ptx, pty, pn, hw, es, ee, b)) q->approx++; sh_emit(q, li, b, gx, gy, hasrep ? &cur : NULL); } }
         } else if (rid >= 23 && rid <= 27) {
             u8 info = rb(&r);
             if (info & 1) gl = ru(&r); if (info & 2) gd = ru(&r);
-            if (rid == 27) { if (info & 32) ru(&r); }
+            if (rid == 27) { if (info & 32) rad = (i64)ru(&r); }
             else {
-                if (rid == 26 && (info & 128)) ru(&r);
+                if (rid == 26 && (info & 128)) ctype = ru(&r);
                 if (info & 64) gw = (i64)ru(&r);
                 if (info & 32) gh = (i64)ru(&r);
                 if (rid == 23) { ru(&r); ru(&r); } else if (rid != 26) ru(&r);
+                /* these types give one side only; the other follows from the type and also becomes the remembered width / height */
+                if (rid == 26 && ctype >= 16 && ctype != 24) { if (ctype == 20 || ctype == 21) gw = 2 * gh; else if (ctype == 22 || ctype == 23) gh = 2 * gw; else gh = gw; }
             }
             if (info & 16) { i64 v = rs(&r); gx = rel ? gx + v : v; }
             if (info & 8) { i64 v = rs(&r); gy = rel ? gy + v : v; }
-            if (info & 4) rd_rep(&r, &cur, 0);
+            int hasrep = 0;
+            if (info & 4) { rd_rep(&r, &cur, 0); hasrep = (cur.kind != 0); }
+            if (c->nshl && (rid != 27 || rad > 0)) {
+                int li = sh_li(c, gl, gd);
+                if (li >= 0) { i64 b[4] = {0, 0, gw, gh}; if (rid == 27) { b[0] = b[1] = -rad; b[2] = b[3] = rad; } sh_emit(q, li, b, gx, gy, hasrep ? &cur : NULL); }
+            }
         } else if (rid == 19) {
             u8 info = rb(&r); u64 ln;
             if (info & 64) { if (info & 32) ru(&r); else rstr(&r, &ln); }
@@ -728,7 +821,7 @@ static void parse_cell(Ctx *c, Cell *q, const u8 *buf, u64 n) {
         } else die("record %d inside cell content", rid);
     }
     (void)tx; (void)ty;
-    free(cur.xs); free(cur.ys);
+    free(cur.xs); free(cur.ys); free(ptx); free(pty);
 }
 #define BIG_CELL (32u << 20)
 typedef struct { Ctx *c; u32 *order; struct { u32 cell, seg; } *blk; } Work;
@@ -865,6 +958,81 @@ static void place_box(Ctx *c, Cell *q, Place *p, i64 *o) {
         o[0] += lx0; o[1] += ly0; o[2] += lx1; o[3] += ly1;
     }
 }
+/* like place_box, for any box cb given in the child's coordinates */
+static void place_box_of(Cell *q, Place *p, const i64 *cb, i64 *o) {
+    box_fwd(cb, p->x, p->y, p->ori, o);
+    if (p->rep) {
+        RepRec *r = &q->reps[p->rep - 1];
+        i64 x1 = (i64)(r->nx - 1) * r->ax, y1 = (i64)(r->nx - 1) * r->ay, x2 = (i64)(r->ny - 1) * r->bx, y2 = (i64)(r->ny - 1) * r->by;
+        i64 lx0 = 0, lx1 = 0, ly0 = 0, ly1 = 0, xs[3] = {x1, x2, x1 + x2}, ys[3] = {y1, y2, y1 + y2};
+        for (int k = 0; k < 3; k++) { if (xs[k] < lx0) lx0 = xs[k]; if (xs[k] > lx1) lx1 = xs[k]; if (ys[k] < ly0) ly0 = ys[k]; if (ys[k] > ly1) ly1 = ys[k]; }
+        o[0] += lx0; o[1] += ly0; o[2] += lx1; o[3] += ly1;
+    }
+}
+/* one cell: sort its shape boxes by layer and bucket */
+static void task_shidx(void *vp, u64 i, int tid) {
+    (void)tid; Ctx *c = vp; Cell *q = &c->cells[i]; int nl = c->nshl;
+    q->shc = xcalloc((size_t)nl, sizeof(ShCell));
+    if (!q->nsh) return;
+    i64 sum[MAXSHL]; memset(sum, 0, sizeof sum);
+    for (u64 k = 0; k < q->nsh; k++) {
+        ShRaw *s = &q->sh[k]; ShCell *x = &q->shc[s->li]; int has = (int)x->has_own;
+        box_add(&has, x->own, s->b[0], s->b[1], s->b[2], s->b[3]); x->has_own = 1; x->n++;
+        i64 w = s->b[2] - s->b[0], h = s->b[3] - s->b[1]; sum[s->li] += w > h ? w : h;
+    }
+    u64 s0 = 0, ngo = 0; u64 *cnt[MAXSHL], bigat[MAXSHL];
+    for (int l = 0; l < nl; l++) {
+        ShCell *x = &q->shc[l]; cnt[l] = NULL; bigat[l] = 0;
+        if (!x->n) continue;
+        u64 g = 1; while (g * g * 2 < x->n && g < 4096) g++;
+        i64 w = x->own[2] - x->own[0] + 1, h = x->own[3] - x->own[1] + 1, side = w > h ? w : h;
+        i64 tile = side / (i64)g + 1, avg = sum[l] / (i64)x->n; if (tile < avg) tile = avg;
+        x->tile = tile; x->ox = x->own[0]; x->oy = x->own[1]; x->gnx = (u32)(w / tile + 1); x->gny = (u32)(h / tile + 1);
+        x->s0 = s0; s0 += x->n; x->goff = ngo; ngo += (u64)x->gnx * x->gny + 1;
+        cnt[l] = xcalloc((u64)x->gnx * x->gny + 1, sizeof(u64));
+    }
+    for (u64 k = 0; k < q->nsh; k++) {
+        ShRaw *s = &q->sh[k]; ShCell *x = &q->shc[s->li];
+        if (s->b[2] - s->b[0] > 4 * x->tile || s->b[3] - s->b[1] > 4 * x->tile) { x->nbig++; continue; }
+        cnt[s->li][(u64)((s->b[1] - x->oy) / x->tile) * x->gnx + (u64)((s->b[0] - x->ox) / x->tile) + 1]++;
+    }
+    q->shb = xmalloc(sizeof(i64) * 4 * q->nsh); q->shgo = xmalloc(sizeof(u64) * ngo); q->nshgo = ngo;
+    u64 *fill[MAXSHL];
+    for (int l = 0; l < nl; l++) {
+        ShCell *x = &q->shc[l]; fill[l] = NULL; if (!x->n) continue;
+        u64 nb = (u64)x->gnx * x->gny;
+        for (u64 k = 0; k < nb; k++) cnt[l][k + 1] += cnt[l][k];
+        memcpy(q->shgo + x->goff, cnt[l], sizeof(u64) * (nb + 1));
+        fill[l] = xmalloc(sizeof(u64) * (nb ? nb : 1)); memcpy(fill[l], cnt[l], sizeof(u64) * nb);
+    }
+    for (u64 k = 0; k < q->nsh; k++) {
+        ShRaw *s = &q->sh[k]; ShCell *x = &q->shc[s->li]; u64 at;
+        if (s->b[2] - s->b[0] > 4 * x->tile || s->b[3] - s->b[1] > 4 * x->tile) at = x->s0 + bigat[s->li]++;
+        else at = x->s0 + x->nbig + fill[s->li][(u64)((s->b[1] - x->oy) / x->tile) * x->gnx + (u64)((s->b[0] - x->ox) / x->tile)]++;
+        memcpy(q->shb + 4 * at, s->b, sizeof(i64) * 4);
+    }
+    for (int l = 0; l < nl; l++) { free(cnt[l]); free(fill[l]); }
+    free(q->sh); q->sh = NULL;
+}
+/* bottom-up (children first): per layer, the box of everything in and below each cell, and the margin its children need */
+static void shape_sub(Ctx *c, const u32 *order) {
+    for (u32 k = 0; k < c->ncell; k++) {
+        Cell *q = &c->cells[order[k]];
+        for (int l = 0; l < c->nshl; l++) {
+            ShCell *x = &q->shc[l]; int has = 0;
+            if (x->has_own) { memcpy(x->sub, x->own, sizeof x->sub); has = 1; }
+            for (u64 p = 0; p < q->npl; p++) {
+                Place *pl = &q->pl[p]; if (pl->child == NOCELL) continue;
+                Cell *ch = &c->cells[pl->child]; ShCell *cs = &ch->shc[l]; if (!cs->has_sub) continue;
+                i64 b[4]; place_box_of(q, pl, cs->sub, b); box_add(&has, x->sub, b[0], b[1], b[2], b[3]);
+                i64 m = ch->ext[0] - cs->sub[0]; if (ch->ext[1] - cs->sub[1] > m) m = ch->ext[1] - cs->sub[1];
+                if (cs->sub[2] - ch->ext[2] > m) m = cs->sub[2] - ch->ext[2]; if (cs->sub[3] - ch->ext[3] > m) m = cs->sub[3] - ch->ext[3];
+                if (m > x->margin) x->margin = m;
+            }
+            x->has_sub = (u32)has;
+        }
+    }
+}
 static void cell_extent(Ctx *c, Cell *q) {
     int hk = 0; i64 kid[4] = {0, 0, 0, 0};
     for (u64 p = 0; p < q->npl; p++) { i64 b[4]; place_box(c, q, &q->pl[p], b); box_add(&hk, kid, b[0], b[1], b[2], b[3]); }
@@ -952,20 +1120,33 @@ static u64 sb_add(SBuf *b, const char *s, u64 n) {
 
 static int cmd_build(int argc, char **argv) {
     const char *in = NULL, *out = NULL, *top = NULL; int layer = 108, dtype = 0, jobs = 0;
+    u64 shl[MAXSHL][2]; int nshl = 0; memset(shl, 0, sizeof shl);
     for (int k = 0; k < argc; k++) {
         if (!strcmp(argv[k], "--boundary") && k + 1 < argc) { char *e; layer = (int)strtol(argv[++k], &e, 10); dtype = 0; if (*e == '/') dtype = (int)strtol(e + 1, &e, 10); if (*e) die("--boundary must look like 108/0"); }
         else if (!strcmp(argv[k], "--jobs") && k + 1 < argc) jobs = atoi(argv[++k]);
         else if (!strcmp(argv[k], "--top") && k + 1 < argc) top = argv[++k];
+        else if (!strcmp(argv[k], "--shapes") && k + 1 < argc) {
+            const char *t = argv[++k];
+            while (*t) {
+                char *e; if (*t < '0' || *t > '9') die("--shapes must look like 68/20,69/20");
+                u64 l = strtoull(t, &e, 10), d = 0; if (*e == '/') { if (e[1] < '0' || e[1] > '9') die("--shapes must look like 68/20,69/20"); d = strtoull(e + 1, &e, 10); }
+                if (*e && *e != ',') die("--shapes must look like 68/20,69/20");
+                int dup = 0; for (int j = 0; j < nshl; j++) if (shl[j][0] == l && shl[j][1] == d) dup = 1;
+                if (!dup) { if (nshl == MAXSHL) die("--shapes takes at most %d layers", MAXSHL); shl[nshl][0] = l; shl[nshl][1] = d; nshl++; }
+                t = *e ? e + 1 : e;
+            }
+        }
         else if (argv[k][0] == '-' && argv[k][1] == '-') die("unknown option %s", argv[k]);
         else if (!in) in = argv[k]; else if (!out) out = argv[k]; else die("too many arguments");
     }
-    if (!in || !out) die("usage: table build LAYOUT.oas OUT.odb [--boundary 108/0] [--jobs N] [--top NAME]");
+    if (!in || !out) die("usage: table build LAYOUT.oas OUT.odb [--boundary 108/0] [--jobs N] [--top NAME] [--shapes 68/20,69/20]");
     if (jobs <= 0) { long nc = sysconf(_SC_NPROCESSORS_ONLN); jobs = nc > 0 ? (int)nc : 1; }
     g_jobs = jobs;
     double t0 = now();
     int fd = open(in, O_RDONLY); if (fd < 0) die("cannot open %s: %s", in, strerror(errno));
     struct stat sb; if (fstat(fd, &sb)) die("cannot stat %s", in);
     Ctx c; memset(&c, 0, sizeof c); c.n = (u64)sb.st_size; c.layer = layer; c.dtype = dtype;
+    c.nshl = nshl; memcpy(c.shl, shl, sizeof shl);
     c.d = mmap(NULL, c.n ? c.n : 1, PROT_READ, MAP_PRIVATE, fd, 0); if (c.d == MAP_FAILED) die("cannot map %s: %s", in, strerror(errno));
     pthread_mutex_init(&c.mu, NULL);
     printf("+-- OASIS -> index (C, hierarchy kept, arrays kept, no merge) --\n| input    : %s (%.1f MB)\n| output   : %s\n| boundary : layer %d/%d\n| threads  : %d\n+--\n", in, c.n / 1e6, out, layer, dtype, jobs); fflush(stdout);
@@ -1006,6 +1187,19 @@ static int cmd_build(int argc, char **argv) {
     }
     double t4 = now(); printf(" [4/5] boxes   %8.2fs   %u cells (%u without content)\n", t4 - t3, c.ncell, c.ncell - nreal); fflush(stdout);
     par_for(c.ncell, task_index, &c);
+    ShHead sh; memset(&sh, 0, sizeof sh); u64 sh_off = 0, sh_bytes = 0; u64 sh_per[MAXSHL]; memset(sh_per, 0, sizeof sh_per); double tsh = 0;
+    if (c.nshl) {
+        double ta = now();
+        par_for(c.ncell, task_shidx, &c);
+        shape_sub(&c, order);
+        sh.nlayer = (u64)c.nshl;
+        for (u32 k = 0; k < c.ncell; k++) {
+            Cell *q = &c.cells[k]; sh.approx += q->approx;
+            for (int l = 0; l < c.nshl; l++) { ShCell *x = &q->shc[l]; sh_per[l] += x->n; x->s0 += sh.nshape; x->goff += sh.ngoff; }
+            sh.nshape += q->nsh; sh.ngoff += q->nshgo;
+        }
+        tsh = now() - ta;
+    }
     /* write the file */
     FILE *f = fopen(out, "wb"); if (!f) die("cannot write %s: %s", out, strerror(errno));
     static char iobuf[1 << 22]; setvbuf(f, iobuf, _IOFBF, sizeof iobuf);
@@ -1037,6 +1231,11 @@ static int cmd_build(int argc, char **argv) {
     h.nplace = np; h.nrep = nr; h.n_goff = ngo; h.n_gent = nge; h.n_big = nbg;
     h.off_cell = sizeof(Header); h.off_place = h.off_cell + sizeof(CellRec) * (u64)c.ncell; h.off_rep = h.off_place + sizeof(Place) * np;
     h.off_goff = h.off_rep + sizeof(RepRec) * nr; h.off_gent = h.off_goff + 8 * ngo; h.off_big = h.off_gent + 4 * nge; h.off_str = h.off_big + 4 * nbg; h.len_str = sbuf.n;
+    if (c.nshl) {
+        u64 end = h.off_str + h.len_str; sh_off = (end + 7) & ~7ull;
+        sh.off_lay = sh_off + sizeof(ShHead); sh.off_cell = sh.off_lay + 16 * sh.nlayer; sh.off_box = sh.off_cell + sizeof(ShCell) * (u64)c.ncell * sh.nlayer; sh.off_goff = sh.off_box + 32 * sh.nshape;
+        sh_bytes = sh.off_goff + 8 * sh.ngoff - end; h.reserved[0] = sh_off;
+    }
     wr(f, &h, sizeof h); wr(f, cr, sizeof(CellRec) * (size_t)c.ncell);
     for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].pl, sizeof(Place) * c.cells[k].npl);
     for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].reps, sizeof(RepRec) * c.cells[k].nrep);
@@ -1044,12 +1243,24 @@ static int cmd_build(int argc, char **argv) {
     for (u32 k = 0; k < c.ncell; k++) if (c.cells[k].gnx) wr(f, c.cells[k].gent, 4 * c.cells[k].ngent);
     for (u32 k = 0; k < c.ncell; k++) if (c.cells[k].gnx) wr(f, c.cells[k].big, 4 * c.cells[k].nbig);
     wr(f, sbuf.s, sbuf.n);
+    if (c.nshl) {
+        static const char zero8[8] = {0}; wr(f, zero8, (size_t)(sh_off - (h.off_str + h.len_str)));
+        wr(f, &sh, sizeof sh); wr(f, c.shl, 16 * (size_t)sh.nlayer);
+        for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].shc, sizeof(ShCell) * (size_t)sh.nlayer);
+        for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].shb, 32 * (size_t)c.cells[k].nsh);
+        for (u32 k = 0; k < c.ncell; k++) wr(f, c.cells[k].shgo, 8 * (size_t)c.cells[k].nshgo);
+    }
     if (fclose(f)) die("write failed: %s", strerror(errno));
-    double t5 = now(); u64 osz = h.off_str + h.len_str;
+    double t5 = now(); u64 osz = h.off_str + h.len_str + sh_bytes;
     printf(" [5/5] index   %8.2fs   wrote %.1f MB\n", t5 - t4, osz / 1e6);
     u32 nsrc[4] = {0, 0, 0, 0}; for (u32 k = 0; k < nreal; k++) nsrc[c.cells[k].src]++;
     printf("+-- done --\n| top cell          : %s\n| cells             : %u\n| placement records : %llu  (arrays kept as one record: %llu)\n| expanded rows     : %llu\n| if flattened      : %llu instances\n| output            : %s (%.1f MB)\n| time              : %.2fs total  (scan %.2f, names %.2f, decode %.2f, boxes %.2f, index+write %.2f)\n+--\n",
            c.cells[topi].name, c.ncell, (unsigned long long)np, (unsigned long long)nr, (unsigned long long)nflat_all, (unsigned long long)leaf[topi], out, osz / 1e6, t5 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4);
+    if (c.nshl) {
+        printf(" shapes stored (one box per shape), %.2fs to sort them:\n", tsh);
+        for (int l = 0; l < c.nshl; l++) printf("   layer %llu/%llu : %llu shapes\n", (unsigned long long)c.shl[l][0], (unsigned long long)c.shl[l][1], (unsigned long long)sh_per[l]);
+        if (sh.approx) printf(" ! %llu paths have a slanted segment: their box is the outer bound, not exact\n", (unsigned long long)sh.approx);
+    }
     if (nroot > 1) printf(" ! %u cells are not placed by any other cell; using %s as top (give --top to choose)\n", nroot, c.cells[topi].name);
     if (skipped) printf(" ! %llu placements with magnification or non-90-degree angle were left out\n", (unsigned long long)skipped);
     if (nsrc[3] || nsrc[0]) printf(" ! %u cells have neither a shape on layer %d/%d nor placements: %u use the box of all their rectangles and polygons, %u are a point\n", nsrc[3] + nsrc[0], layer, dtype, nsrc[3], nsrc[0]);
@@ -1058,7 +1269,7 @@ static int cmd_build(int argc, char **argv) {
 }
 
 /* ---------- reading the output file ---------- */
-typedef struct { const u8 *d; u64 n; const Header *h; const CellRec *cell; const Place *pl; const RepRec *rep; const u64 *goff; const u32 *gent, *big; const char *str; } Db;
+typedef struct { const u8 *d; u64 n; const Header *h; const CellRec *cell; const Place *pl; const RepRec *rep; const u64 *goff; const u32 *gent, *big; const char *str; const ShHead *sh; const u64 *shlay; const ShCell *shc; const i64 *shbox; const u64 *shgoff; } Db;
 static void db_open(Db *db, const char *path) {
     int fd = open(path, O_RDONLY); if (fd < 0) die("database not found: %s (run build first)", path);
     struct stat sb; if (fstat(fd, &sb)) die("cannot stat %s", path);
@@ -1068,9 +1279,17 @@ static void db_open(Db *db, const char *path) {
     if (db->h->off_str + db->h->len_str > db->n) die("%s is truncated", path);
     db->cell = (const CellRec *)(db->d + db->h->off_cell); db->pl = (const Place *)(db->d + db->h->off_place); db->rep = (const RepRec *)(db->d + db->h->off_rep);
     db->goff = (const u64 *)(db->d + db->h->off_goff); db->gent = (const u32 *)(db->d + db->h->off_gent); db->big = (const u32 *)(db->d + db->h->off_big); db->str = (const char *)(db->d + db->h->off_str);
+    db->sh = NULL;
+    if (db->h->reserved[0]) {
+        u64 o = db->h->reserved[0]; if (o + sizeof(ShHead) > db->n) die("%s is truncated", path);
+        db->sh = (const ShHead *)(db->d + o);
+        if (db->sh->off_goff + 8 * db->sh->ngoff > db->n) die("%s is truncated", path);
+        db->shlay = (const u64 *)(db->d + db->sh->off_lay); db->shc = (const ShCell *)(db->d + db->sh->off_cell);
+        db->shbox = (const i64 *)(db->d + db->sh->off_box); db->shgoff = (const u64 *)(db->d + db->sh->off_goff);
+    }
 }
 typedef struct { u32 child; int ori; i64 x, y; u32 name; } Link;
-typedef struct { Db *db; Link chain[80]; int depth; u64 hits, limit; int only_leaf, stop; u64 *count; } Q;
+typedef struct { Db *db; Link chain[80]; int depth; u64 hits, limit; int only_leaf, stop; u64 *count; int shmode; u64 li; i64 rst[81][4]; } Q;
 static void q_emit(Q *q, int leaf) {
     Db *db = q->db; Link *last = &q->chain[q->depth - 1];
     if (q->only_leaf && !leaf) return;
@@ -1088,9 +1307,11 @@ static void q_emit(Q *q, int leaf) {
 }
 /* Queries work on a rectangle r = {x0, y0, x1, y1} in the coordinates of the current cell; a point is a rectangle of size 0. */
 static u64 q_rec(Q *q, u32 ci, const i64 *r);
+static void sh_hit(Q *q, const Place *p, i64 ex, i64 ey);
 static void q_hit(Q *q, const Place *p, i64 ex, i64 ey, u64 *n, const i64 *r) {
     Db *db = q->db; (*n)++;
     if (q->depth >= 79 || q->stop) return;
+    if (q->shmode) { sh_hit(q, p, ex, ey); return; }
     Link *l = &q->chain[q->depth++]; l->child = p->child; l->ori = p->ori; l->x = ex; l->y = ey; l->name = p->name;
     u64 deeper = 0; int haskids = (p->child != NOCELL && db->cell[p->child].np > 0);
     if (haskids) {
@@ -1160,6 +1381,80 @@ static u64 q_rec(Q *q, u32 ci, const i64 *r) {
     }
     return n;
 }
+/* ---------- shapes of one layer that touch a rectangle ---------- */
+static i64 to_grid(double v, double unit, int um);
+static void sh_rec(Q *q, u32 ci, const i64 *r);
+/* a placement whose cell box touches the widened rectangle: go down only if the child's shapes can touch the real one */
+static void sh_hit(Q *q, const Place *p, i64 ex, i64 ey) {
+    Db *db = q->db; if (p->child == NOCELL) return;
+    const ShCell *cs = &db->shc[(u64)p->child * db->sh->nlayer + q->li]; if (!cs->has_sub) return;
+    const i64 *r = q->rst[q->depth]; i64 ax, ay, bx, by, cr[4];
+    pt_inv(r[0], r[1], ex, ey, p->ori, &ax, &ay); pt_inv(r[2], r[3], ex, ey, p->ori, &bx, &by);
+    cr[0] = ax < bx ? ax : bx; cr[1] = ay < by ? ay : by; cr[2] = ax > bx ? ax : bx; cr[3] = ay > by ? ay : by;
+    if (cr[0] > cs->sub[2] || cr[2] < cs->sub[0] || cr[1] > cs->sub[3] || cr[3] < cs->sub[1]) return;
+    Link *l = &q->chain[q->depth++]; l->child = p->child; l->ori = p->ori; l->x = ex; l->y = ey; l->name = p->name;
+    sh_rec(q, p->child, cr);
+    q->depth--;
+}
+static void sh_out(Q *q, u32 ci, const i64 *bx) {
+    Db *db = q->db;
+    if (q->limit && q->hits >= q->limit) { q->stop = 1; return; }
+    q->hits++;
+    if (q->count) { q->count[ci]++; return; }
+    i64 b[4], t[4]; memcpy(b, bx, sizeof b);
+    for (int k = q->depth - 1; k >= 0; k--) { box_fwd(b, q->chain[k].x, q->chain[k].y, q->chain[k].ori, t); memcpy(b, t, sizeof b); }
+    printf("%llu/%llu\t%lld\t%lld\t%lld\t%lld\t%s\t", (unsigned long long)db->shlay[2 * q->li], (unsigned long long)db->shlay[2 * q->li + 1], (long long)b[0], (long long)b[1], (long long)b[2], (long long)b[3], db->str + db->cell[ci].name);
+    for (int k = 0; k < q->depth; k++) { Link *l = &q->chain[k]; if (k) putchar('/'); if (l->name) fputs(db->str + l->name, stdout); else printf("<%s>", db->str + db->cell[l->child].name); }
+    putchar('\n');
+}
+static void sh_rec(Q *q, u32 ci, const i64 *r) {
+    Db *db = q->db; const ShCell *s = &db->shc[(u64)ci * db->sh->nlayer + q->li];
+    memcpy(q->rst[q->depth], r, sizeof(i64) * 4);
+    if (s->n && !(r[0] > s->own[2] || r[2] < s->own[0] || r[1] > s->own[3] || r[3] < s->own[1])) {
+        const i64 *bx = db->shbox + 4 * s->s0;
+        for (u64 k = 0; k < s->nbig && !q->stop; k++) { const i64 *b = bx + 4 * k; if (b[0] <= r[2] && b[2] >= r[0] && b[1] <= r[3] && b[3] >= r[1]) sh_out(q, ci, b); }
+        const i64 *sb = bx + 4 * s->nbig; const u64 *go = db->shgoff + s->goff;
+        /* a bucketed box is at most 4 tiles wide and is filed under its lower-left corner: look 4 buckets further left and down */
+        i64 gx0 = fdiv(r[0] - s->ox, s->tile) - 4, gy0 = fdiv(r[1] - s->oy, s->tile) - 4, gx1 = fdiv(r[2] - s->ox, s->tile), gy1 = fdiv(r[3] - s->oy, s->tile);
+        if (gx0 < 0) gx0 = 0; if (gy0 < 0) gy0 = 0; if (gx1 >= (i64)s->gnx) gx1 = (i64)s->gnx - 1; if (gy1 >= (i64)s->gny) gy1 = (i64)s->gny - 1;
+        for (i64 gy = gy0; gy <= gy1 && !q->stop; gy++) {
+            const u64 *row = go + (u64)gy * s->gnx;
+            for (u64 k = row[gx0]; k < row[gx1 + 1] && !q->stop; k++) { const i64 *b = sb + 4 * k; if (b[0] <= r[2] && b[2] >= r[0] && b[1] <= r[3] && b[3] >= r[1]) sh_out(q, ci, b); }
+        }
+    }
+    if (!s->has_sub || q->stop || !db->cell[ci].np) return;
+    i64 w[4] = {r[0] - s->margin, r[1] - s->margin, r[2] + s->margin, r[3] + s->margin};    /* a child's shapes may reach outside its cell box */
+    q_rec(q, ci, w);
+}
+static void print_counts(Q *q);
+/* shapes OUT X0 Y0 X1 Y1 [--layer L/D] [--um] [--count] [--limit N] */
+static int cmd_shapes(int argc, char **argv) {
+    const char *path = NULL, *lay = NULL; double v[4] = {0, 0, 0, 0}; int um = 0, na = 0, count = 0; u64 limit = 0;
+    for (int k = 0; k < argc; k++) {
+        if (!strcmp(argv[k], "--um")) um = 1; else if (!strcmp(argv[k], "--count")) count = 1;
+        else if (!strcmp(argv[k], "--limit") && k + 1 < argc) limit = strtoull(argv[++k], NULL, 10);
+        else if (!strcmp(argv[k], "--layer") && k + 1 < argc) lay = argv[++k];
+        else if (!path) path = argv[k]; else if (na < 4) v[na++] = atof(argv[k]); else die("too many arguments");
+    }
+    if (!path || na != 4) die("usage: shapes OUT X0 Y0 X1 Y1 [--layer L/D] [--um] [--count] [--limit N]");
+    Db db; db_open(&db, path);
+    if (!db.sh) die("%s has no shapes: build it with --shapes LAYER/DATATYPE", path);
+    u64 li = 0;
+    if (lay) {
+        char *e; u64 l = strtoull(lay, &e, 10), d = 0; if (*e == '/') d = strtoull(e + 1, &e, 10);
+        if (*e || lay[0] < '0' || lay[0] > '9') die("--layer must look like 68/20");
+        for (li = 0; li < db.sh->nlayer; li++) if (db.shlay[2 * li] == l && db.shlay[2 * li + 1] == d) break;
+        if (li == db.sh->nlayer) die("layer %llu/%llu was not stored in %s", (unsigned long long)l, (unsigned long long)d, path);
+    } else if (db.sh->nlayer != 1) die("several layers are stored: pick one with --layer");
+    static char obuf[1 << 20]; setvbuf(stdout, obuf, _IOFBF, sizeof obuf);
+    i64 r[4], a = to_grid(v[0], db.h->unit, um), b = to_grid(v[1], db.h->unit, um), c = to_grid(v[2], db.h->unit, um), d = to_grid(v[3], db.h->unit, um);
+    r[0] = a < c ? a : c; r[1] = b < d ? b : d; r[2] = a > c ? a : c; r[3] = b > d ? b : d;
+    Q *q = xcalloc(1, sizeof(Q)); q->db = &db; q->limit = limit; q->shmode = 1; q->li = li;
+    if (count) q->count = xcalloc(db.h->ncell ? db.h->ncell : 1, sizeof(u64));
+    sh_rec(q, (u32)db.h->top, r);
+    if (count) print_counts(q);
+    return 0;
+}
 static i64 to_grid(double v, double unit, int um) { if (!um) return (i64)v; double a = v * unit; return (i64)(a < 0 ? a - 0.5 : a + 0.5); }
 static void print_counts(Q *q) {
     Db *db = q->db; u64 tot = 0;
@@ -1208,6 +1503,7 @@ static int cmd_info(int argc, char **argv) {
     Db db; db_open(&db, argv[0]); const Header *h = db.h;
     printf("top %s\ncells %llu\nplacement_records %llu\narray_records %llu\nflat_instances %llu\nskipped %llu\ngrid_per_um %g\nboundary %lld/%lld\nbytes %llu\n", db.str + db.cell[h->top].name, (unsigned long long)h->ncell, (unsigned long long)h->nplace, (unsigned long long)h->nrep,
            (unsigned long long)h->nflat, (unsigned long long)h->skipped, h->unit, (long long)h->layer, (long long)h->dtype, (unsigned long long)db.n);
+    if (db.sh) { printf("shapes"); for (u64 l = 0; l < db.sh->nlayer; l++) printf(" %llu/%llu", (unsigned long long)db.shlay[2 * l], (unsigned long long)db.shlay[2 * l + 1]); printf("\nshape_boxes %llu\n", (unsigned long long)db.sh->nshape); }
     return 0;
 }
 /* ---------- convert to SQLite (same tables as table.py in merge mode) ---------- */
@@ -1302,11 +1598,12 @@ static int cmd_export(int argc, char **argv) { (void)argc; (void)argv; die("this
 #endif
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: table build|at|region|flat|dump|info|export ...\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: table build|at|region|flat|shapes|dump|info|export ...\n"); return 2; }
     if (!strcmp(argv[1], "build")) return cmd_build(argc - 2, argv + 2);
     if (!strcmp(argv[1], "at")) return cmd_query(argc - 2, argv + 2, 0);
     if (!strcmp(argv[1], "region")) return cmd_query(argc - 2, argv + 2, 1);
     if (!strcmp(argv[1], "flat")) return cmd_query(argc - 2, argv + 2, 2);
+    if (!strcmp(argv[1], "shapes")) return cmd_shapes(argc - 2, argv + 2);
     if (!strcmp(argv[1], "dump")) return cmd_dump(argc - 2, argv + 2);
     if (!strcmp(argv[1], "info")) return cmd_info(argc - 2, argv + 2);
     if (!strcmp(argv[1], "export")) return cmd_export(argc - 2, argv + 2);

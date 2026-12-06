@@ -6,6 +6,8 @@
     python3 table.py at    OUT.db X Y [--um]                # what covers this coordinate
     python3 table.py region OUT.db X0 Y0 X1 Y1 [--um] [--leaf] [--count] [--limit N]   # what touches this rectangle
     python3 table.py flat  OUT.db [--count] [--limit N]     # every lowest-level instance with its box in top coordinates
+    python3 table.py build LAYOUT.oas OUT.db --shapes 68/20,69/20      # also store one box per shape on these layers
+    python3 table.py shapes OUT.db X0 Y0 X1 Y1 [--layer 68/20] [--um] [--count] [--limit N]   # shapes of one layer touching this rectangle
 
 Two table layouts:
   default          cell(id, name, box, box_src, n_place, tile, ox, oy) hierarchy kept: one row per placement record
@@ -53,6 +55,17 @@ Files with very many cells:
 Screen: the three commands print ASCII boxes and one progress line per stage (scan, names, decode, merge/index or
 write) with live CPU and memory; on a terminal the line updates in place, otherwise it prints every 10% or 5 seconds.
 --plain gives plain text ("at --plain" is tab separated, for programs).
+
+Shapes (--shapes): after the main tables a second pass stores one box per shape on the given layers (rectangles,
+polygons, paths, trapezoids, circles; no text). A shape stays in its own cell, in that cell's coordinates (nothing is
+flattened), in OUT.db.shapes/s_NNN.db; OUT.db gets three more tables:
+  shapecell(cell, layer, count, box, tile, part file), shapeext(cell, layer, reach of the shapes in and below the cell,
+  margin), shapeparts.
+"shapes" walks down from the top cell and prints every shape touching the rectangle in top coordinates, one per line:
+layer, x0 y0 x1 y1, owning cell, instance path. Shapes of a child may reach outside its boundary box (margin says how
+far), so the rectangle is widened by the margin when looking for children.
+Only boxes are stored, not vertices. For a path with a slanted segment the box is an outer bound (the count is printed).
+A cell is read into memory whole for this pass; it is not split into pieces.
 
 Limits (each prints a warning and is recorded in meta):
   - --top-only keeps only the direct placements of the top cell (see above).
@@ -304,7 +317,7 @@ def scan(d, init, target, want_layer=None, keep_rep=False):
     seen = False         # has an element appeared in this piece yet
     lead = []            # properties before any element: they belong to the last element of the previous piece
     # shared modal state of shapes (only meaningful with want_layer)
-    gl = gd = None; gx = gy = gw = gh = 0; gpl = None
+    gl = gd = None; gx = gy = gw = gh = 0; gpl = None; gct = 0
     tx = ty = 0
     bb = None
     ab = None            # box of all rectangles and polygons (fallback when there is no boundary layer)
@@ -494,11 +507,15 @@ def scan(d, init, target, want_layer=None, keep_rep=False):
             if rid == 27:
                 if info & 32: _, i = u(d, i)
             else:
-                if rid == 26 and info & 128: _, i = u(d, i)
+                if rid == 26 and info & 128: gct, i = u(d, i)
                 if info & 64: gw, i = u(d, i)
                 if info & 32: gh, i = u(d, i)
                 if rid == 23: _, i = u(d, i); _, i = u(d, i)
                 elif rid != 26: _, i = u(d, i)
+                if rid == 26 and gct >= 16 and gct != 24:
+                    if gct in (20, 21): gw = 2 * gh
+                    elif gct in (22, 23): gh = 2 * gw
+                    else: gh = gw
             if info & 16:
                 v, i = sg(d, i); gx = gx + v if rel else v
             if info & 8:
@@ -1535,6 +1552,7 @@ def clear_out(out):
     if os.path.exists(out):
         os.remove(out)
     shutil.rmtree(parts_dir(out), ignore_errors=True)
+    shutil.rmtree(out + '.shapes', ignore_errors=True)
 
 
 def build(path, out, boundary=(108, 0), top=None, jobs=None, tmp=None, quiet=False, tile_cover=0.999, ui=None, parts=False, strict=False):
@@ -1848,7 +1866,7 @@ def pt_inv(px, py, x, y, ori):
     return dx, dy
 
 
-def hbuild(path, out, boundary=(108, 0), top=None, jobs=None, tmp=None, quiet=False, tile_cover=0.999, ui=None, parts=False):
+def hbuild(path, out, boundary=(108, 0), top=None, jobs=None, tmp=None, quiet=False, tile_cover=0.999, ui=None, parts=False, shapes=None):
     """Hier mode (not flattened): one row per placement record; table size follows what the file contains.
     parts=True: no merge. Placements stay in out.parts/part_NNN.db written by each process; out holds cell and meta."""
     t0 = time.time()
@@ -1872,11 +1890,14 @@ def hbuild(path, out, boundary=(108, 0), top=None, jobs=None, tmp=None, quiet=Fa
     tmpdir = tempfile.mkdtemp(prefix='table_', dir=tmp)
     QUIET[0] = quiet
     try:
-        return _hbuild(path, out, boundary, top, jobs, tmpdir, say, msgs, unit, cells, segs, size, t0, tile_cover)
+        res = _hbuild(path, out, boundary, top, jobs, tmpdir, say, msgs, unit, cells, segs, size, t0, tile_cover)
     finally:
         if _G.get('f'):
             _G.pop('f').close()
         shutil.rmtree(tmpdir, ignore_errors=True)
+    if shapes:
+        res['shapes'] = build_shapes(path, out, shapes, cells, segs, size, jobs, ui, say)
+    return res
 
 
 def _hbuild(path, out, boundary, top, jobs, tmpdir, say, msgs, unit, cells, segs, size, t0, tile_cover):
@@ -2499,6 +2520,527 @@ def read_rows(dbpath, table, cols):
         db.close()
 
 
+# ---------- shapes (only with build --shapes LAYER/DATATYPE) ----------
+def shapes_dir(out):
+    return out + '.shapes'
+
+
+def parse_layers(text):
+    """'68/20,69/20' -> [(68, 20), (69, 20)]. Digits only; a missing datatype means 0."""
+    out = []
+    for part in text.split(','):
+        l, _, dt = part.strip().partition('/')
+        ok = lambda v: bool(v) and all(ch in '0123456789' for ch in v)
+        if not ok(l) or (dt and not ok(dt)):
+            raise ValueError('a layer must look like 68/20 (layer/datatype, digits only); got %r' % part)
+        if (int(l), int(dt or 0)) not in out:
+            out.append((int(l), int(dt or 0)))
+    return out
+
+
+def plist_pts(d, i):
+    """Point list -> [(x, y), ...] relative to the first point, which is not included."""
+    t, i = u(d, i)
+    n, i = u(d, i)
+    x = y = 0
+    pts = []
+    if t < 2:
+        horiz = t == 0
+        for _ in range(n):
+            v, i = sg(d, i)
+            if horiz:
+                x += v
+            else:
+                y += v
+            horiz = not horiz
+            pts.append((x, y))
+    elif t < 4:
+        for _ in range(n):
+            v, i = u(d, i)
+            if t == 2:
+                dx, dy = DIRS[v & 3]; m = v >> 2
+            else:
+                dx, dy = DIRS[v & 7]; m = v >> 3
+            x += dx * m; y += dy * m
+            pts.append((x, y))
+    else:
+        ddx = ddy = 0
+        for _ in range(n):
+            dx, dy, i = gdelta(d, i)
+            if t == 5:
+                ddx += dx; ddy += dy
+                dx, dy = ddx, ddy
+            x += dx; y += dy
+            pts.append((x, y))
+    return pts, i
+
+
+def path_box(pts, hw, es, ee):
+    """Box of a path relative to its first point. pts = the points after the first; hw = half width; es, ee = extension at the start and end.
+    Returns (box, exact). Exact when every segment is horizontal or vertical; with a slanted segment the box of all points is
+    widened by 3 half widths plus the extension: an outer bound (a corner sharper than 45 degrees may still reach past it)."""
+    full = [(0, 0)] + list(pts)
+    segs = [(full[k], full[k + 1]) for k in range(len(full) - 1) if full[k] != full[k + 1]]
+    if not segs:
+        return (-max(hw, es), -hw, max(hw, ee), hw), True
+    if any(p[0] != q[0] and p[1] != q[1] for p, q in segs):
+        m = 3 * hw + max(es, ee, 0)      # a slanted end reaches (extension + half width); a corner tip at multiples of 45 degrees about 2.6 half widths
+        xs = [p[0] for p in full]; ys = [p[1] for p in full]
+        return (min(xs) - m, min(ys) - m, max(xs) + m, max(ys) + m), False
+    x0 = y0 = 1 << 62
+    x1 = y1 = -(1 << 62)
+    last = len(segs) - 1
+    for k, (p, q) in enumerate(segs):
+        a = es if k == 0 else hw          # an inner corner is a square joint: each segment reaches half a width further
+        b = ee if k == last else hw
+        if p[1] == q[1]:
+            if q[0] > p[0]:
+                bx = (p[0] - a, p[1] - hw, q[0] + b, p[1] + hw)
+            else:
+                bx = (q[0] - b, p[1] - hw, p[0] + a, p[1] + hw)
+        else:
+            if q[1] > p[1]:
+                bx = (p[0] - hw, p[1] - a, p[0] + hw, q[1] + b)
+            else:
+                bx = (p[0] - hw, q[1] - b, p[0] + hw, p[1] + a)
+        if bx[0] < x0: x0 = bx[0]
+        if bx[1] < y0: y0 = bx[1]
+        if bx[2] > x1: x1 = bx[2]
+        if bx[3] > y1: y1 = bx[3]
+    return (x0, y0, x1, y1), True
+
+
+def scan_shapes(d, want):
+    """Decode the whole content of one cell (inflated, known starting state) and collect the box of every shape on the layers in want.
+    Returns ({(layer, datatype): array('q') with 4 numbers x0,y0,x1,y1 per box}, number of boxes that are not exact).
+    Kept: rectangles, polygons, paths, trapezoids, circles. Text and XGEOMETRY are not."""
+    out = {}
+    approx = 0
+    rel = False
+    cur_rep = None
+    gl = gd = None
+    gx = gy = gw = gh = 0
+    gpl = None           # box of the polygon point list
+    ppts = None          # path point list
+    hw = es = ee = 0
+    ctype = 0
+    rad = 0
+    n = len(d)
+    i = 0
+    while i < n:
+        rid = d[i]
+        i += 1
+        box = None
+        info = 0
+        if rid == 20:
+            info = d[i]; i += 1
+            if info & 1: gl, i = u(d, i)
+            if info & 2: gd, i = u(d, i)
+            if info & 64: gw, i = u(d, i)
+            if info & 128: gh = gw
+            elif info & 32: gh, i = u(d, i)
+            if info & 16:
+                v, i = sg(d, i); gx = gx + v if rel else v
+            if info & 8:
+                v, i = sg(d, i); gy = gy + v if rel else v
+            box = (0, 0, gw, gh)
+        elif rid == 21:
+            info = d[i]; i += 1
+            if info & 1: gl, i = u(d, i)
+            if info & 2: gd, i = u(d, i)
+            if info & 32: gpl, i = plist_bbox(d, i)
+            if info & 16:
+                v, i = sg(d, i); gx = gx + v if rel else v
+            if info & 8:
+                v, i = sg(d, i); gy = gy + v if rel else v
+            box = gpl
+        elif rid == 22:
+            info = d[i]; i += 1
+            if info & 1: gl, i = u(d, i)
+            if info & 2: gd, i = u(d, i)
+            if info & 64: hw, i = u(d, i)
+            if info & 128:
+                e = d[i]; i += 1
+                s = (e >> 2) & 3
+                if s == 1: es = 0
+                elif s == 2: es = hw
+                elif s == 3: es, i = sg(d, i)
+                s = e & 3
+                if s == 1: ee = 0
+                elif s == 2: ee = hw
+                elif s == 3: ee, i = sg(d, i)
+            if info & 32: ppts, i = plist_pts(d, i)
+            if info & 16:
+                v, i = sg(d, i); gx = gx + v if rel else v
+            if info & 8:
+                v, i = sg(d, i); gy = gy + v if rel else v
+            if (gl, gd) in want and ppts is not None:
+                box, exact = path_box(ppts, hw, es, ee)
+                if not exact:
+                    approx += 1
+        elif 23 <= rid <= 26:
+            info = d[i]; i += 1
+            if info & 1: gl, i = u(d, i)
+            if info & 2: gd, i = u(d, i)
+            if rid == 26 and info & 128: ctype, i = u(d, i)
+            if info & 64: gw, i = u(d, i)
+            if info & 32: gh, i = u(d, i)
+            if rid == 23: _, i = u(d, i); _, i = u(d, i)
+            elif rid != 26: _, i = u(d, i)
+            if info & 16:
+                v, i = sg(d, i); gx = gx + v if rel else v
+            if info & 8:
+                v, i = sg(d, i); gy = gy + v if rel else v
+            if rid == 26 and ctype >= 16 and ctype != 24:
+                # these types give one side only; the other follows from the type and also becomes the remembered width / height
+                if ctype in (20, 21): gw = 2 * gh
+                elif ctype in (22, 23): gh = 2 * gw
+                else: gh = gw
+            box = (0, 0, gw, gh)
+        elif rid == 27:
+            info = d[i]; i += 1
+            if info & 1: gl, i = u(d, i)
+            if info & 2: gd, i = u(d, i)
+            if info & 32: rad, i = u(d, i)
+            if info & 16:
+                v, i = sg(d, i); gx = gx + v if rel else v
+            if info & 8:
+                v, i = sg(d, i); gy = gy + v if rel else v
+            box = (-rad, -rad, rad, rad) if rad else None      # a circle of radius 0 has no area: left out
+        elif rid == 17 or rid == 18:
+            info = d[i]; i += 1
+            if info & 128:
+                if info & 64: _, i = u(d, i)
+                else: _, i = st(d, i)
+            if rid == 18:
+                if info & 4: _, i = real(d, i)
+                if info & 2: _, i = real(d, i)
+            if info & 32: _, i = sg(d, i)
+            if info & 16: _, i = sg(d, i)
+            if info & 8:
+                spec, i = rep(d, i)
+                if spec is not None:
+                    cur_rep = spec
+            continue
+        elif rid == 28 or rid == 29:
+            _, _, i = prop(d, i, rid)
+            continue
+        elif rid == 19:
+            info = d[i]; i += 1
+            if info & 64:
+                if info & 32: _, i = u(d, i)
+                else: _, i = st(d, i)
+            if info & 1: _, i = u(d, i)
+            if info & 2: _, i = u(d, i)
+            if info & 16: _, i = sg(d, i)
+            if info & 8: _, i = sg(d, i)
+            if info & 4:
+                spec, i = rep(d, i)
+                if spec is not None:
+                    cur_rep = spec
+            continue
+        elif rid == 33:
+            info = d[i]; i += 1
+            _, i = u(d, i)
+            if info & 1: gl, i = u(d, i)
+            if info & 2: gd, i = u(d, i)
+            _, i = st(d, i)
+            if info & 16:
+                v, i = sg(d, i); gx = gx + v if rel else v
+            if info & 8:
+                v, i = sg(d, i); gy = gy + v if rel else v
+            if info & 4:
+                spec, i = rep(d, i)
+                if spec is not None:
+                    cur_rep = spec
+            continue
+        elif rid == 15:
+            rel = False
+            continue
+        elif rid == 16:
+            rel = True
+            continue
+        elif rid == 0:
+            continue
+        elif rid == 32:
+            _, i = u(d, i); _, i = st(d, i)
+            continue
+        else:
+            raise ValueError('record %d at %d inside cell content' % (rid, i - 1))
+        # everything reaching this point is a shape: the repetition is state shared by all records, so it is read whether or not the layer is wanted
+        spec = None
+        if info & 4:
+            spec, i = rep(d, i)
+            if spec is None:
+                spec = cur_rep
+            else:
+                cur_rep = spec
+        if box is None or (gl, gd) not in want:
+            continue
+        arr = out.get((gl, gd))
+        if arr is None:
+            arr = out[(gl, gd)] = array('q')
+        if spec is None:
+            arr.extend((gx + box[0], gy + box[1], gx + box[2], gy + box[3]))
+        else:
+            ex, ey = rep_xy(spec, gx, gy)
+            a, b, c, e2 = box
+            for k in range(len(ex)):
+                x = ex[k]; y = ey[k]
+                arr.extend((x + a, y + b, x + c, y + e2))
+    return out, approx
+
+
+def shape_tiles(arr):
+    """All boxes of one cell and layer -> (tile size T, origin ox, oy, extent). A box larger than T gets no tile (tile stays NULL)."""
+    n = len(arr) // 4
+    dims = sorted(max(arr[4 * k + 2] - arr[4 * k], arr[4 * k + 3] - arr[4 * k + 1]) for k in range(n))
+    T = max(1, dims[min(n - 1, (n * 99) // 100)])
+    ext = (min(arr[0::4]), min(arr[1::4]), max(arr[2::4]), max(arr[3::4]))
+    T = max(T, (max(ext[2] - ext[0], ext[3] - ext[1]) >> 22) + 1)     # the tile number must fit in 24 bits
+    return T, ext[0], ext[1], ext
+
+
+def job_shapes(args):
+    """One pack of cells: decode the shape boxes of the wanted layers into its own file and index it."""
+    part_path, lst, want = args
+    if os.path.exists(part_path):
+        os.remove(part_path)
+    c = sqlite3.connect(part_path)
+    c.executescript('pragma journal_mode=off; pragma synchronous=off; pragma page_size=65536; pragma cache_size=-200000;'
+                    'create table shape(id integer primary key, cell int, layer int, dtype int, x0 int, y0 int, x1 int, y1 int, tile int);')
+    res = []
+    approx = 0
+    for cellid, segs in lst:
+        got, ap = scan_shapes(b''.join(load(s) for s in segs), want)
+        approx += ap
+        for (l, dt), arr in sorted(got.items()):
+            T, ox, oy, ext = shape_tiles(arr)
+            n = len(arr) // 4
+            c.executemany('insert into shape(cell,layer,dtype,x0,y0,x1,y1,tile) values(?,?,?,?,?,?,?,?)', (
+                (cellid, l, dt, arr[4 * k], arr[4 * k + 1], arr[4 * k + 2], arr[4 * k + 3],
+                 None if max(arr[4 * k + 2] - arr[4 * k], arr[4 * k + 3] - arr[4 * k + 1]) > T
+                 else ((arr[4 * k] - ox) // T) * 16777216 + (arr[4 * k + 1] - oy) // T) for k in range(n)))
+            res.append((cellid, l, dt, n) + ext + (T, ox, oy))
+    c.execute('create index shape_ct on shape(cell, layer, dtype, tile)')
+    c.commit(); c.close()
+    return res, approx
+
+
+def tr_mul(p, c):
+    """Two placements combined into one: c first (child in parent), then p (parent in grandparent). A placement is (x, y, orientation)."""
+    px, py, po = p
+    cx, cy, co = c
+    x0, y0, _, _ = box_fwd((cx, cy, cx, cy), px, py, po)
+    if po & 4:
+        return (x0, y0, ((po - co) & 3) | ((co ^ 4) & 4))
+    return (x0, y0, ((po + co) & 3) | (co & 4))
+
+
+def build_shapes(path, out, layers, cells, segs, size, jobs=None, ui=None, say=None):
+    """A second pass: store the shape boxes of every layer in layers in out.shapes/s_NNN.db; the summary tables (shapecell, shapeext, shapeparts) go into out.
+    Cell ids are the same as in the main tables (position in cells + 1)."""
+    t0 = time.time()
+    want = frozenset(layers)
+    d = shapes_dir(out)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    cid = {k: n for n, (k, _) in enumerate(cells, 1)}
+    items = [(size[k], cid[k], segs[k]) for k, _ in cells if segs[k]]
+    n, _ = pick_jobs([it[0] for it in items], jobs)
+    bins = split_parts(items, n)
+    files = ['s_%03d.db' % b for b in range(len(bins))]
+    res = []
+    approx = 0
+    if bins:
+        with Pool(min(n, len(bins)), _init, (path, None, frozenset(), None)) as p:
+            pend = [p.apply_async(job_shapes, ((os.path.join(d, files[b]), [it[1:] for it in bn[1]], want),)) for b, bn in enumerate(bins)]
+            if ui:
+                ui.wait(pend, [bn[0] for bn in bins], 1, 2, 'shapes', pool=p)
+                ui.done()
+            for b, r in enumerate(pend):
+                rows, ap = r.get()
+                approx += ap
+                res += [row + (b,) for row in rows]
+    t1 = time.time()
+    if ui:
+        ui.start(2, 2, 'extents', 0)
+    db = sqlite3.connect(out)
+    meta = dict(db.execute('select key, value from meta'))
+    cellbox = {r[0]: r[1:] for r in db.execute('select id, x0, y0, x1, y1 from cell')}
+    db.close()
+    # which (child cell, orientation) each cell places and the range of the origins: used to work out, bottom-up, how far the shapes of a layer reach in and below each cell
+    kids = collections.defaultdict(dict)
+    sql = 'select parent, child, ori, min(x), min(y), max(x), max(y) from place group by parent, child, ori'
+    if meta.get('layout') == 'parts':
+        db = sqlite3.connect(out)
+        pfiles = [r[0] for r in db.execute('select file from parts order by id')]
+        db.close()
+        srcs = [os.path.join(parts_dir(out), f) for f in pfiles]
+    else:
+        srcs = [out]
+    for src in srcs:
+        c = sqlite3.connect(src)
+        for parent, child, ori, ax, ay, bx, by in c.execute(sql):
+            g = kids[parent]
+            o = g.get((child, ori))
+            g[(child, ori)] = (ax, ay, bx, by) if o is None else (min(o[0], ax), min(o[1], ay), max(o[2], bx), max(o[3], by))
+        c.close()
+    own = collections.defaultdict(dict)
+    for row in res:
+        own[(row[1], row[2])][row[0]] = row[4:8]
+    extrows = []
+    for (l, dt), mine in own.items():
+        sub = {}
+        marg = {}
+        # bottom-up without recursion, so a deep hierarchy cannot hit the Python recursion limit
+        for start in list(kids) + list(mine):
+            if start in sub:
+                continue
+            stack = [(start, iter(kids.get(start, ())))]
+            sub[start] = None          # placeholder; also stops a cycle (which should not exist)
+            while stack:
+                cell, it = stack[-1]
+                nxt = None
+                for child, _ in it:
+                    if child is not None and child not in sub:      # child None = a cell not defined in this file: no shapes to add
+                        nxt = child
+                        break
+                if nxt is not None:
+                    sub[nxt] = None
+                    stack.append((nxt, iter(kids.get(nxt, ()))))
+                    continue
+                stack.pop()
+                e = mine.get(cell)
+                m = 0
+                for (child, ori), (ax, ay, bx, by) in kids.get(cell, {}).items():
+                    s = sub.get(child)
+                    if s is None:
+                        continue
+                    a = box_fwd(s, ax, ay, ori)
+                    b = box_fwd(s, bx, by, ori)
+                    q = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+                    e = q if e is None else (min(e[0], q[0]), min(e[1], q[1]), max(e[2], q[2]), max(e[3], q[3]))
+                    cb = cellbox.get(child, (0, 0, 0, 0))
+                    m = max(m, cb[0] - s[0], cb[1] - s[1], s[2] - cb[2], s[3] - cb[3])
+                sub[cell] = e
+                marg[cell] = m
+        extrows += [(cell, l, dt) + e + (marg.get(cell, 0),) for cell, e in sub.items() if e is not None]
+    db = sqlite3.connect(out)
+    db.executescript('''
+        drop table if exists shapecell; drop table if exists shapeext; drop table if exists shapeparts;
+        create table shapecell(cell int, layer int, dtype int, n int, x0 int, y0 int, x1 int, y1 int, tile int, ox int, oy int, part int,
+                               primary key(cell, layer, dtype)) without rowid;
+        create table shapeext(cell int, layer int, dtype int, x0 int, y0 int, x1 int, y1 int, margin int,
+                              primary key(cell, layer, dtype)) without rowid;
+        create table shapeparts(id integer primary key, file text);''')
+    db.executemany('insert into shapecell values(?,?,?,?,?,?,?,?,?,?,?,?)', res)
+    db.executemany('insert into shapeext values(?,?,?,?,?,?,?,?)', extrows)
+    db.executemany('insert into shapeparts values(?,?)', list(enumerate(files)))
+    total = sum(r[3] for r in res)
+    for key, v in (('shapes', ','.join('%d/%d' % ld for ld in layers)), ('shapes_count', total), ('shapes_approx', approx)):
+        db.execute('insert or replace into meta values(?,?)', (key, v))
+    db.commit(); db.close()
+    t2 = time.time()
+    per = collections.Counter()
+    for r in res:
+        per[(r[1], r[2])] += r[3]
+    info = {'count': total, 'approx': approx, 'layers': {'%d/%d' % ld: per.get(ld, 0) for ld in layers}, 'files': len(files),
+            'sec': {'decode': t1 - t0, 'extents': t2 - t1}}
+    if ui:
+        ui.done()
+        rows = [('layer %d/%d' % ld, '%s shapes' % _n(per.get(ld, 0))) for ld in layers]
+        rows += [('output', '%s/  (%d files)' % (d, len(files))), ('time', 'decode %.1fs, extents %.1fs' % (t1 - t0, t2 - t1))]
+        if approx:
+            rows.append(('note', '%s paths have a slanted segment: their box is the outer bound, not exact' % _n(approx)))
+        ui.box('shapes stored (one box per shape)', rows)
+    elif say:
+        say('shapes %d on %s; decode %.1fs, extents %.1fs%s' % (total, ','.join('%d/%d' % ld for ld in layers), t1 - t0, t2 - t1,
+                                                              '; %d slanted paths use an outer bound' % approx if approx else ''))
+    return info
+
+
+def shape_layers(dbpath):
+    db = sqlite3.connect(dbpath)
+    r = db.execute("select value from meta where key='shapes'").fetchone()
+    db.close()
+    if not r:
+        raise ValueError('%s has no shapes: build it with --shapes LAYER/DATATYPE' % dbpath)
+    return parse_layers(r[0])
+
+
+def hshapes(dbpath, x0, y0, x1, y1, layer, um=False):
+    """Every shape of one layer that touches the rectangle (x0,y0)-(x1,y1). Yields (box in top coordinates, name of the cell holding the shape, instance path of that cell).
+    Shapes of the top cell itself have an empty path."""
+    db, meta, cellrow = _hopen(dbpath)
+    l, dt = layer
+    if (l, dt) not in shape_layers(dbpath):
+        db.close()
+        raise ValueError('layer %d/%d was not stored; this file has %s' % (l, dt, meta.get('shapes')))
+    if um:
+        g = meta['grid_per_um']
+        x0, y0, x1, y1 = round(x0 * g), round(y0 * g), round(x1 * g), round(y1 * g)
+    x0, x1 = min(x0, x1), max(x0, x1)
+    y0, y1 = min(y0, y1), max(y0, y1)
+    scell = {r[0]: r[1:] for r in db.execute('select cell, tile, ox, oy, part from shapecell where layer=? and dtype=?', (l, dt))}
+    sext = {r[0]: r[1:] for r in db.execute('select cell, x0, y0, x1, y1, margin from shapeext where layer=? and dtype=?', (l, dt))}
+    sfiles = dict(db.execute('select id, file from shapeparts'))
+    fetch, close = _place_fetch(dbpath, db, meta)
+    sconn = {}
+    q = 'select child, x, y, ori, name from place where parent=:p %s and x0<=:X1 and x1>=:X0 and y0<=:Y1 and y1>=:Y0'
+    qs = 'select x0, y0, x1, y1 from shape where cell=:c and layer=:l and dtype=:d %s and x0<=:X1 and x1>=:X0 and y0<=:Y1 and y1>=:Y0'
+
+    def tiles_of(r, T, ox, oy):
+        ta, tb = (r[0] - ox) // T - 1, (r[2] - ox) // T
+        tc, td = (r[1] - oy) // T - 1, (r[3] - oy) // T
+        if (tb - ta + 1) * (td - tc + 1) > 64:
+            return None
+        return ','.join(str(a * 16777216 + b) for a in range(ta, tb + 1) for b in range(tc, td + 1))
+
+    def rec(cell, r, tr, names, depth):
+        sc = scell.get(cell)
+        if sc is not None:
+            T, ox, oy, part = sc
+            c = sconn.get(part)
+            if c is None:
+                c = sconn[part] = sqlite3.connect(os.path.join(shapes_dir(dbpath), sfiles[part]))
+            prm = {'c': cell, 'l': l, 'd': dt, 'X0': r[0], 'Y0': r[1], 'X1': r[2], 'Y1': r[3]}
+            tl = tiles_of(r, T, ox, oy)
+            sql = qs % '' if tl is None else qs % ('and tile in (%s)' % tl) + ' union all ' + qs % 'and tile is null'
+            cname = cellrow[cell][0]
+            path = '/'.join(names)
+            for bx in c.execute(sql, prm):
+                yield (bx if tr is None else box_fwd(bx, tr[0], tr[1], tr[2])), cname, path
+        se = sext.get(cell)
+        if se is None or not cellrow[cell][1] or depth >= 64:
+            return
+        m = se[4]
+        _, _, T, ox, oy = cellrow[cell]
+        w = (r[0] - m, r[1] - m, r[2] + m, r[3] + m)       # shapes of a child may reach outside its own box, so look this much further out
+        prm = {'p': cell, 'X0': w[0], 'Y0': w[1], 'X1': w[2], 'Y1': w[3]}
+        tl = tiles_of(w, T, ox, oy)
+        rows = fetch(cell, q % '' if tl is None else q % ('and tile in (%s)' % tl) + ' union all ' + q % 'and tile is null', prm)
+        for child, cx, cy, ori, name in rows:
+            s = sext.get(child)
+            if s is None:
+                continue
+            ax, ay = pt_inv(r[0], r[1], cx, cy, ori)
+            bx, by = pt_inv(r[2], r[3], cx, cy, ori)
+            cr = (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+            if cr[0] > s[2] or cr[2] < s[0] or cr[1] > s[3] or cr[3] < s[1]:
+                continue
+            cname = cellrow[child][0] if child in cellrow else '?'
+            ctr = (cx, cy, ori) if tr is None else tr_mul(tr, (cx, cy, ori))
+            yield from rec(child, cr, ctr, names + [name if name else '<%s>' % cname], depth + 1)
+
+    try:
+        yield from rec(meta['top_id'], (x0, y0, x1, y1), None, [], 0)
+    finally:
+        for c in sconn.values():
+            c.close()
+        close()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = ap.add_subparsers(dest='cmd')
@@ -2510,6 +3052,13 @@ def main(argv=None):
     p.add_argument('--top-only', action='store_true', help='only the direct placements of the top cell, one row per instance; an error if the file has deeper levels')
     p.add_argument('--plain', action='store_true', help='no progress lines or boxes, only a few plain text lines')
     p.add_argument('--merge', action='store_true', help='merge into a single database file (default: every process writes its own part file under DB.parts/)')
+    p.add_argument('--shapes', help='also store one box per shape on these layers, e.g. 68/20,69/20 (kept in DB.shapes/)')
+    p = sub.add_parser('shapes', help='shapes of one layer that touch a rectangle (needs build --shapes)'); p.add_argument('db')
+    for nm in ('x0', 'y0', 'x1', 'y1'):
+        p.add_argument(nm, type=float)
+    p.add_argument('--layer', help='LAYER/DATATYPE; may be left out when only one layer was stored')
+    p.add_argument('--um', action='store_true'); p.add_argument('--count', action='store_true', help='print a count per cell instead of one line per shape')
+    p.add_argument('--limit', type=int, default=0)
     p = sub.add_parser('region', help='everything that touches a rectangle'); p.add_argument('db')
     for nm in ('x0', 'y0', 'x1', 'y1'):
         p.add_argument(nm, type=float)
@@ -2567,10 +3116,43 @@ def main(argv=None):
             ap.error('--boundary must look like 108/0 (layer/datatype, digits only); got %r' % a.boundary)
         if a.top_only and a.hier:
             ap.error('--top-only and --hier cannot be used together')
+        if a.top_only and a.shapes:
+            ap.error('--shapes needs the hierarchy: it cannot be used with --top-only')
+        try:
+            shp = parse_layers(a.shapes) if a.shapes else None
+        except ValueError as e:
+            ap.error('--shapes: %s' % e)
         if a.top_only:
             build(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge, strict=True)
         else:
-            hbuild(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge)
+            hbuild(a.oas, a.db, (int(l), int(dt or 0)), a.top, a.jobs, a.tmp, ui=None if a.plain else UI(), parts=not a.merge, shapes=shp)
+    elif a.cmd == 'shapes':
+        if not os.path.isfile(a.db):
+            raise OSError('database not found: %s (run build first)' % a.db)
+        have = shape_layers(a.db)
+        if a.layer:
+            lay = parse_layers(a.layer)
+        elif len(have) == 1:
+            lay = have
+        else:
+            raise ValueError('several layers are stored (%s): pick one with --layer' % ','.join('%d/%d' % ld for ld in have))
+        box = (a.x0, a.y0, a.x1, a.y1) if a.um else (int(a.x0), int(a.y0), int(a.x1), int(a.y1))
+        counts = collections.Counter()
+        n = 0
+        w = sys.stdout.write
+        for ld in lay:
+            for bx, cname, path in hshapes(a.db, box[0], box[1], box[2], box[3], ld, a.um):
+                if a.limit and n >= a.limit:
+                    break
+                n += 1
+                if a.count:
+                    counts[cname] += 1
+                else:
+                    w('%d/%d\t%d\t%d\t%d\t%d\t%s\t%s\n' % (ld[0], ld[1], bx[0], bx[1], bx[2], bx[3], cname, path))
+        if a.count:
+            for name, v in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0]))):
+                w('%d\t%s\n' % (v, name))
+            w('%d\t(total)\n' % n)
     elif a.cmd in ('region', 'flat'):
         if not os.path.isfile(a.db):
             raise OSError('database not found: %s (run build first)' % a.db)
