@@ -6881,7 +6881,7 @@ def as_oas(path, work):
 def layer(text, what):
     m = re.match(r'^(\d+)[/.](\d+)$', text)
     if not m:
-        raise CannotJudge('%s must look like 100/0' % what)
+        raise CannotJudge('%s must be LAYER/DATATYPE, two whole numbers' % what)
     return int(m.group(1)), int(m.group(2))
 
 
@@ -7193,31 +7193,33 @@ After the layout is changed all three run again, not only the one that failed.
 ## (1) Do placed cells overlap
 
 ```sh
-python3 $V overlap LAYOUT --boundary 100/0 [--parent CELL] [--out REPORT]
+python3 $V overlap LAYOUT --boundary LAYER/DATATYPE [--parent CELL] [--out REPORT]
 ```
 
 - Rule: under one parent (the top cell unless --parent is given), two cells that have a boundary shape must not overlap with area.
   Sharing an edge is fine.
-- `--boundary` must be the layer that holds the outline of a cell in this technology, the one where every standard cell has exactly
-  one rectangle: ASAP7 `100/0`, sky130 `81/4`. With the wrong layer nothing can be compared and the result is 2, never a pass.
-  (sky130 `235/4` is wrong: standard cells have no shape there.)
+- `--boundary` must be the layer that holds the outline of a cell in your technology: the one where every standard cell has exactly
+  one rectangle (look it up in the layer map of the technology; it is not the same number everywhere). With the wrong layer nothing
+  can be compared and the result is 2, never a pass.
 - Cells without a boundary shape (vias, a block of power routing) are not compared; the third line of the report says how many
   cell types were left out.
 
 ## (2) Does the metal agree with the names
 
 ```sh
-python3 $V connect LAYOUT --metal M1=19/0 --metal M2=20/0 --via V1=21/0:M1:M2 \
-        --def DESIGN.def --def-scale 4 [--out REPORT]
+python3 $V connect LAYOUT --metal M1=L/D --metal M2=L/D --via V1=L/D:M1:M2 \
+        --def DESIGN.def --def-scale N [--out REPORT]
 ```
+
+`L/D` stands for the layer and datatype numbers of your technology, `L/T` for a text layer and text type.
 
 Labels (which point should belong to which net) come from one of three places; the first two can be mixed with the third:
 
 | source | option | when |
 |---|---|---|
-| routing in a DEF | `--def FILE --def-scale N` | after place and route: both ends of every wire piece and every via of every net become labels, so the DEF is the reference. N = layout units per DEF unit (4 for an ASAP7 GDS) |
+| routing in a DEF | `--def FILE --def-scale N` | after place and route: both ends of every wire piece and every via of every net become labels, so the DEF is the reference. N = layout units per DEF unit (both files state their units) |
 | text file | `--labels FILE [--labels-scale N]` | your own points, one per line: `METAL<tab>x<tab>y<tab>NAME` |
-| texts in the layout | `--label 68/5=M1 [--label-depth N]` | the layout has pin texts. Names in deeper cells repeat, so usually add `--label-depth 0` or `1` |
+| texts in the layout | `--label L/T=M1 [--label-depth N]` | the layout has pin texts. Names in deeper cells repeat, so usually add `--label-depth 0` or `1` |
 
 - Rule: on one metal layer, shapes that overlap or share a piece of edge are connected (one corner point is not enough); a via must
   overlap the metal below and above with area. Short = two names on one group, open = one name on two groups, floating = a label on
@@ -7248,19 +7250,10 @@ python3 $V drcdiff BASE.lyrdb NEW.lyrdb [--allow RULE ...] [--out REPORT]
 - A `.gds` layout is converted first with KLayout (it must be on PATH, or set `KLAYOUT`); the converted file is kept in the work
   folder for the next run. Other layouts are read directly.
 - On first use `table.c` and `check.c` next to `verify.py` are compiled (into `--work` or `~/.cache/layout-verify`). Without a
-  compiler `table.py` and `check.py` are used: same result, much slower (a CPU block with 270 thousand placements and 1.7 million
-  shapes: about 1 second in C, about 5 minutes in Python). The first line of every report says which was used.
+  compiler `table.py` and `check.py` are used: same result, much slower (hundreds of times on a block with a few million shapes).
+  The first line of every report says which was used.
 - The four programs also work on their own: `table.*` builds placement tables and answers queries, `check.*` is the connectivity
   check (`check.py` also has `trace` to follow one net and `--why A B` to show how two names are joined).
-
-## What it was checked against
-
-| case | result |
-|---|---|
-| a RISC-V CPU block in ASAP7, as routed | (1) 0 pairs; (2) against 386,805 points of its DEF: 0 short, 0 open, 0 floating, one group for each of 20,567 nets |
-| the same block with five cells moved on purpose | (1) 7 pairs, each with one of the five cells; (3) 94 new violations, all next to those cells |
-| the same block with one via removed and one bridge added | (2) exactly 1 open and 1 short, at the two places changed |
-| C against Python | 1,500 reports on random layouts, two memory blocks, the whole CPU block: the same group for group |
 
 ## Limits
 
@@ -7273,8 +7266,8 @@ MANIFEST='table.py 155818 6a99aa2c730458559cfb14dc03a7218e80a522cfb87a28ec5430a0
 table.c 125877 5426d0e3779497adb4f933b631bfb384dcaee2e3e5eb1a24942d75a7dc4de6da
 check.py 40192 e1c2e7b6519b6aab182d9d4c10ff8d91844bb21bdffc409044694221b9c5de79
 check.c 43067 b877bda5cc6170562ff2bf2282fedf8128c4523182ae1763eb237631ddcd674c
-verify.py 20099 a3926d7379eb302443dfb9fa6a8573d0f10c45004698cb4eae940491790b0032
-SKILL.md 6436 a5124c73a907a2a7b3f874fdfb4abe604ffeda754111e2f2a3834db921e381d8'
+verify.py 20120 2dfe46990a4212506a021e7c22b1d63ed866707ffb05dc34e29041644b60d8d6
+SKILL.md 5884 80df5c8135ec0525203888d1b90776d15fcaafa37c6c97292d63947ec11967d7'
 
 if [ "${LIST:-0}" = 1 ]; then
   printf '%s\n' "$MANIFEST"; exit 0
