@@ -1,6 +1,7 @@
 #!/bin/sh
-# table.sh - one file that carries table.py, table.c, check.py, check.c, verify.py and SKILL.md.
-#            verify.py gives a PASS / FAIL verdict with the other four; SKILL.md says how and when to use it.
+# table.sh - one file that carries table.py, table.c, check.py, check.c, verify.py, flow.py, view.py and SKILL.md.
+#            verify.py gives a PASS / FAIL verdict with the first four; flow.py runs its checks as gates in a fixed order;
+#            view.py makes a static page that shows where the cells are; SKILL.md says how and when to use them.
 #
 #   sh table.sh [DIR]             write the files into DIR (default: ./table-tools), check them, compile "table" and "check"
 #   sh table.sh --no-build [DIR]  only write and check the files
@@ -16,7 +17,7 @@ for a in "$@"; do
   case "$a" in
     --no-build) BUILD=0 ;;
     --list) LIST=1 ;;
-    --help|-h) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --help|-h) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "table.sh: unknown option $a" >&2; exit 2 ;;
     *) if [ -n "$DIR" ]; then echo "table.sh: give one folder" >&2; exit 2; fi; DIR=$a ;;
   esac
@@ -7165,10 +7166,453 @@ def main(argv=None):
 if __name__ == '__main__':
     sys.exit(main())
 __TABLE_SH_END_OF_VERIFY_PY__
+cat > "$1/flow.py" <<'__TABLE_SH_END_OF_FLOW_PY__'
+#!/usr/bin/env python3
+"""Run the checks of verify.py as a fixed sequence of gates and write down what happened. Standard library only.
+
+    flow.py CASE.json --out DIR [--keep-going]
+
+CASE.json says what to check (paths are relative to the file):
+    {"name": "block A",
+     "layout": "a.gds",
+     "boundary": "100.0",
+     "drc": {"base": "base.lyrdb", "new": "a.lyrdb", "allow": []},
+     "connect": {"metal": ["M1=L.D", "M2=L.D"], "via": ["V1=L.D:M1:M2"], "def": "a.def", "def_scale": 1}}
+(L.D = the layer and datatype numbers of your technology; 100.0 above is only an example)
+"drc" and "connect" may be left out; that gate is then recorded as not configured.
+
+The gates, always in this order: overlap -> drcdiff -> connect. A gate that fails or cannot judge stops the flow: the gates
+after it are recorded as blocked, not as passed. --keep-going runs them anyway (to see everything that is wrong at once); the
+verdict of the flow is still that of the first gate that did not pass.
+
+Written to DIR: one report per gate (NN_gate.txt, first line PASS / FAIL), flow.json (every gate: status, verdict line, seconds,
+command, report file) and loop.json (the same as steps for a flow view: done / failed / queued).
+Exit code: 0 every configured gate passed, 1 a gate failed, 2 a gate could not judge or the case file is wrong.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GATES = [('overlap', 'Cell overlap', 'no two placed cells overlap'),
+         ('drcdiff', 'DRC difference', 'no violation that the base report does not have'),
+         ('connect', 'Connectivity', '0 short, 0 open, 0 floating label')]
+
+
+def command(case, gate, base, out):
+    v = [sys.executable, os.path.join(HERE, 'verify.py')]
+    p = lambda x: x if os.path.isabs(x) else os.path.join(base, x)
+    if gate == 'overlap':
+        if not case.get('layout') or not case.get('boundary'):
+            return None
+        return v + ['overlap', p(case['layout']), '--boundary', str(case['boundary'])] + (['--parent', case['parent']] if case.get('parent') else []) + ['--out', out]
+    if gate == 'drcdiff':
+        d = case.get('drc')
+        if not d:
+            return None
+        cmd = v + ['drcdiff', p(d['base']), p(d['new'])]
+        for r in d.get('allow', []):
+            cmd += ['--allow', r]
+        return cmd + ['--out', out]
+    c = case.get('connect')
+    if not c or not case.get('layout'):
+        return None
+    cmd = v + ['connect', p(case['layout'])]
+    for k in ('metal', 'via', 'label'):
+        for x in c.get(k, []):
+            cmd += ['--' + k, x]
+    if c.get('def'):
+        cmd += ['--def', p(c['def']), '--def-scale', str(c.get('def_scale', 1))]
+    if c.get('labels'):
+        cmd += ['--labels', p(c['labels']), '--labels-scale', str(c.get('labels_scale', 1))]
+    if c.get('label_depth') is not None:
+        cmd += ['--label-depth', str(c['label_depth'])]
+    return cmd + ['--out', out]
+
+
+def run_flow(case, base, out_dir, keep_going=False, work=None):
+    os.makedirs(out_dir, exist_ok=True)
+    stages = []; stopped = None
+    for n, (gate, label, rule) in enumerate(GATES, 1):
+        rep = os.path.join(out_dir, '%02d_%s.txt' % (n, gate))
+        if os.path.exists(rep):
+            os.remove(rep)          # never leave a report of an earlier run standing next to this one
+        st = {'id': gate, 'label': label, 'rule': rule, 'report': None, 'line': None, 'seconds': None, 'command': None}
+        cmd = command(case, gate, base, rep)
+        if cmd is None:
+            st['status'] = 'not_configured'
+        elif stopped and not keep_going:
+            st['status'] = 'blocked'; st['line'] = 'not run: %s did not pass' % stopped
+        else:
+            if work:
+                cmd += ['--work', work]
+            t = time.time()
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            st['seconds'] = round(time.time() - t, 2)
+            st['command'] = ' '.join(os.path.basename(c) if os.sep in c and os.path.exists(c) else c for c in cmd[1:])
+            first = (r.stdout.splitlines() or [''])[0]
+            # the exit code decides; the first line must agree with it, otherwise there is no verdict
+            if r.returncode == 0 and first.startswith('PASS'):
+                st['status'] = 'pass'
+            elif r.returncode == 1 and first.startswith('FAIL'):
+                st['status'] = 'fail'
+            else:
+                st['status'] = 'no_verdict'
+            st['line'] = first or (r.stderr.strip().splitlines() or ['no output'])[-1]
+            st['report'] = os.path.basename(rep) if os.path.isfile(rep) else None
+            if st['status'] != 'pass' and stopped is None:
+                stopped = gate
+        stages.append(st)
+    ran = [s for s in stages if s['status'] in ('pass', 'fail', 'no_verdict')]
+    first_bad = next((s for s in stages if s['status'] in ('fail', 'no_verdict')), None)
+    if not ran:
+        verdict, code = 'NO VERDICT', 2
+    elif first_bad is None:
+        verdict, code = 'PASS', 0
+    elif first_bad['status'] == 'fail':
+        verdict, code = 'FAIL', 1
+    else:
+        verdict, code = 'NO VERDICT', 2
+    flow = {'name': case.get('name') or '', 'verdict': verdict, 'stopped_at': first_bad['id'] if first_bad else None, 'keep_going': bool(keep_going), 'stages': stages}
+    status = {'pass': 'done', 'fail': 'failed', 'no_verdict': 'failed', 'blocked': 'queued', 'not_configured': 'queued'}
+    loop = {'title': flow['name'], 'iteration': 1,
+            'steps': [{'id': s['id'], 'label': s['label'], 'status': status[s['status']],
+                       'summary': s['line'] or ('not configured for this case' if s['status'] == 'not_configured' else ''),
+                       'time': None if s['seconds'] is None else int(s['seconds'] * 1000),
+                       'artifacts': [{'name': s['report'], 'status': 'pass' if s['status'] == 'pass' else 'fail'}] if s['report'] else []} for s in stages],
+            'loops': []}
+    with open(os.path.join(out_dir, 'flow.json'), 'w') as f:
+        json.dump(flow, f, indent=1)
+    with open(os.path.join(out_dir, 'loop.json'), 'w') as f:
+        json.dump(loop, f, indent=1)
+    return code, flow
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('case'); ap.add_argument('--out', required=True); ap.add_argument('--keep-going', action='store_true')
+    ap.add_argument('--work', help='folder for compiled programs and temporary files')
+    a = ap.parse_args(argv)
+    try:
+        with open(a.case) as f:
+            case = json.load(f)
+        if not isinstance(case, dict):
+            raise ValueError('the case file must hold one object')
+    except (OSError, ValueError) as e:
+        print('NO VERDICT flow: cannot read the case file %s: %s' % (a.case, e))
+        return 2
+    code, flow = run_flow(case, os.path.dirname(os.path.abspath(a.case)), a.out, a.keep_going, a.work)
+    print('%s flow%s: %s' % (flow['verdict'], ' ' + flow['name'] if flow['name'] else '', 'every configured gate passed' if code == 0 else 'stopped at %s' % flow['stopped_at'] if flow['stopped_at'] else 'no gate is configured'))
+    for s in flow['stages']:
+        print('  %-14s %-14s %s%s' % (s['label'], s['status'].replace('_', ' '), s['line'] or '', '  (%.1fs)' % s['seconds'] if s['seconds'] is not None else ''))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+__TABLE_SH_END_OF_FLOW_PY__
+cat > "$1/view.py" <<'__TABLE_SH_END_OF_VIEW_PY__'
+#!/usr/bin/env python3
+"""Make a static page that shows where every placed cell of one parent is. Standard library only; no server-side code.
+
+    view.py LAYOUT_OR_DB OUT_DIR [--boundary 100.0] [--parent CELL] [--marks REPORT] [--title TEXT] [--work DIR]
+
+  LAYOUT_OR_DB  a layout (then --boundary is needed and the table is built first), or a database already built by
+                table.py / "table export" (a file that starts with "SQLite format 3")
+  OUT_DIR       gets index.html and a folder d/ with the data, cut into tiles so the page only loads what is on screen
+  --marks       a report written by "verify.py overlap": every overlapping pair becomes a red box and a line in a list;
+                clicking the line goes there
+
+The page: drag to move, wheel or the buttons to zoom. Zoomed out it shows a density map; zoomed in, every cell as a box.
+Click a cell for its type, name and box; type "x,y" to go to a point and list the cells on it. A link can point at a
+place: index.html#at=X,Y (layout units).
+Open it through a web server (for example: python3 -m http.server in OUT_DIR), not as a file: the page fetches its tiles.
+
+Written to OUT_DIR/d: meta.json (extent, tile size, units, cell types, the few very large placements, marks),
+c_<tile>.bin (16 bytes per placement: x0, y0 as int32, width, height, cell type as uint16, 2 spare), n_<tile>.txt (names,
+one per line, same order), dens.bin (a 512 x 512 map of how many placements start in each pixel, one byte each).
+Cells that have no outline shape of their own (vias, routing blocks) are hidden until "all" is switched on; their box is
+only the extent of whatever they contain.
+"""
+import argparse
+import json
+import math
+import os
+import shutil
+import sqlite3
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PX = 512
+ROW = struct.Struct('<iiHHHH')
+
+PAGE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#fff;--fg:#1c2330;--mut:#667085;--line:#d9dee7;--card:#f6f7f9;--cell:#2f6fde;--fill:#9aa7bd;--mark:#d92d20}
+@media (prefers-color-scheme:dark){:root{--bg:#12151b;--fg:#e8ebf1;--mut:#98a2b3;--line:#2a303b;--card:#1a1f28;--cell:#6ea0ff;--fill:#56627a;--mark:#ff6b5e}}
+*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column}
+header{padding:8px 12px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+header b{font-size:15px}header span{color:var(--mut);font-size:12px}
+input,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:5px 9px}
+input{width:150px}button{cursor:pointer}#wrap{flex:1;display:flex;min-height:0}
+#stage{flex:1;position:relative;min-width:0}canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+#side{width:300px;max-width:42vw;border-left:1px solid var(--line);overflow:auto;padding:10px;font-size:13px}
+#side h3{margin:10px 0 4px;font-size:12px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+#side div.it{padding:5px 6px;border-radius:6px;cursor:pointer;word-break:break-all}#side div.it:hover{background:var(--card)}
+#side small{color:var(--mut);display:block}#pos{position:absolute;left:8px;bottom:8px;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:2px 7px;font-size:12px;color:var(--mut)}
+@media (max-width:640px){#wrap{flex-direction:column}#side{width:auto;max-width:none;border-left:0;border-top:1px solid var(--line);max-height:38vh}input{width:110px}}
+</style></head><body>
+<header><b id="ttl"></b><span id="sum"></span>
+<input id="go" placeholder="x,y" aria-label="go to x,y"><button id="um" title="switch units"></button>
+<button id="all" title="also show cells that have no outline of their own (vias, routing blocks)"></button>
+<button id="zi" aria-label="zoom in">+</button><button id="zo" aria-label="zoom out">&minus;</button><button id="fit">fit</button></header>
+<div id="wrap"><div id="stage"><canvas id="cv"></canvas><div id="pos"></div></div>
+<div id="side"><div id="info"><small>Click a cell, or type a point as x,y.</small></div><div id="marks"></div></div></div>
+<script>
+'use strict';
+const $ = (i) => document.getElementById(i), cv = $('cv'), ctx = cv.getContext('2d');
+let M, dens, um = true, all = false, view, picked = null, hits = [], seq = 0;
+const tiles = new Map(), names = new Map();
+const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt = (v) => um ? (v / M.unit).toFixed(4).replace(/\.?0+$/, '') : String(Math.round(v));
+const isFill = (n) => /^(FILL|DECAP|TAP|ENDCAP)/i.test(n);
+function size() { const r = cv.getBoundingClientRect(), d = devicePixelRatio || 1; cv.width = Math.max(1, r.width * d); cv.height = Math.max(1, r.height * d); return r; }
+function fit() { const r = cv.getBoundingClientRect(), w = M.ext[2] - M.ext[0], h = M.ext[3] - M.ext[1]; view = { cx: (M.ext[0] + M.ext[2]) / 2, cy: (M.ext[1] + M.ext[3]) / 2, s: Math.min(r.width / (w || 1), r.height / (h || 1)) * 0.94 }; }
+// layout units -> CSS pixels (y up in the layout, down on the screen)
+const sx = (x, r) => (x - view.cx) * view.s + r.width / 2, sy = (y, r) => r.height / 2 - (y - view.cy) * view.s;
+const lx = (px, r) => (px - r.width / 2) / view.s + view.cx, ly = (py, r) => view.cy - (py - r.height / 2) / view.s;
+function tilesFor(x0, y0, x1, y1) {
+  const out = [], a = Math.max(0, Math.floor((x0 - M.maxw - M.ext[0]) / M.cw)), b = Math.min(M.nc - 1, Math.floor((x1 - M.ext[0]) / M.cw));
+  const c = Math.max(0, Math.floor((y0 - M.maxh - M.ext[1]) / M.ch)), d = Math.min(M.nc - 1, Math.floor((y1 - M.ext[1]) / M.ch));
+  for (let j = c; j <= d; j++) for (let i = a; i <= b; i++) out.push(j * M.nc + i);
+  return out;
+}
+const tile = (k) => { if (!tiles.has(k)) tiles.set(k, fetch('d/c_' + k + '.bin').then((r) => r.arrayBuffer()).then((b) => new DataView(b))); return tiles.get(k); };
+const tnames = (k) => { if (!names.has(k)) names.set(k, fetch('d/n_' + k + '.txt').then((r) => r.text()).then((t) => t.split('\n'))); return names.get(k); };
+function row(dv, i, k) { const o = i * 16, x0 = dv.getInt32(o, true), y0 = dv.getInt32(o + 4, true); return { x0, y0, x1: x0 + dv.getUint16(o + 8, true), y1: y0 + dv.getUint16(o + 10, true), m: dv.getUint16(o + 12, true), k, i }; }
+async function visible(x0, y0, x1, y1) {
+  const ks = tilesFor(x0, y0, x1, y1), out = [];
+  const dvs = await Promise.all(ks.map(tile));
+  const shown = (m) => all || M.masters[m][1];
+  dvs.forEach((dv, q) => { for (let i = 0; i < dv.byteLength / 16; i++) { const r = row(dv, i, ks[q]); if (shown(r.m) && r.x1 >= x0 && r.x0 <= x1 && r.y1 >= y0 && r.y0 <= y1) out.push(r); } });
+  M.big.forEach((b, i) => { if (shown(b[4]) && b[2] >= x0 && b[0] <= x1 && b[3] >= y0 && b[1] <= y1) out.push({ x0: b[0], y0: b[1], x1: b[2], y1: b[3], m: b[4], name: b[5], big: i }); });
+  return out;
+}
+async function draw() {
+  const me = ++seq, r = size(), d = devicePixelRatio || 1; ctx.setTransform(d, 0, 0, d, 0, 0); ctx.clearRect(0, 0, r.width, r.height);
+  const x0 = lx(0, r), x1 = lx(r.width, r), y1 = ly(0, r), y0 = ly(r.height, r);
+  const perTile = M.n / (M.nc * M.nc), nt = tilesFor(x0, y0, x1, y1).length, detail = nt * perTile < 60000 && nt <= 36;
+  if (!detail) {                       // density map
+    const img = ctx.createImageData(M.px, M.px), c = css('--cell').match(/\w\w/g).map((h) => parseInt(h, 16));
+    for (let i = 0; i < dens.length; i++) { img.data[4 * i] = c[0]; img.data[4 * i + 1] = c[1]; img.data[4 * i + 2] = c[2]; img.data[4 * i + 3] = dens[i] ? 40 + dens[i] * 0.84 : 0; }
+    const off = document.createElement('canvas'); off.width = off.height = M.px; off.getContext('2d').putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false; ctx.drawImage(off, sx(M.ext[0], r), sy(M.ext[3], r), (M.ext[2] - M.ext[0]) * view.s, (M.ext[3] - M.ext[1]) * view.s);
+    hits = [];
+  } else {
+    const list = await visible(x0, y0, x1, y1); if (me !== seq) return;
+    hits = list; ctx.lineWidth = 1;
+    for (const q of list) {
+      const fill = isFill(M.masters[q.m][0]); ctx.strokeStyle = css(fill ? '--fill' : '--cell'); ctx.globalAlpha = fill ? 0.5 : 0.9;
+      ctx.strokeRect(sx(q.x0, r) + 0.5, sy(q.y1, r) + 0.5, (q.x1 - q.x0) * view.s, (q.y1 - q.y0) * view.s);
+    }
+    ctx.globalAlpha = 1;
+  }
+  ctx.strokeStyle = css('--line'); ctx.strokeRect(sx(M.ext[0], r), sy(M.ext[3], r), (M.ext[2] - M.ext[0]) * view.s, (M.ext[3] - M.ext[1]) * view.s);
+  ctx.strokeStyle = css('--mark'); ctx.lineWidth = 2;
+  for (const m of M.marks) { const w = Math.max(6, (m.box[2] - m.box[0]) * view.s), h = Math.max(6, (m.box[3] - m.box[1]) * view.s); ctx.strokeRect(sx((m.box[0] + m.box[2]) / 2, r) - w / 2, sy((m.box[1] + m.box[3]) / 2, r) - h / 2, w, h); }
+  if (picked) { ctx.strokeStyle = css('--fg'); ctx.lineWidth = 2; ctx.strokeRect(sx(picked.x0, r), sy(picked.y1, r), (picked.x1 - picked.x0) * view.s, (picked.y1 - picked.y0) * view.s); }
+}
+async function nameOf(q) { if (q.name !== undefined) return q.name; const t = await tnames(q.k); return t[q.i] || ''; }
+async function show(list, x, y) {
+  const el = $('info'); el.textContent = '';
+  const head = document.createElement('small'); head.textContent = list.length ? list.length + ' cell(s) at ' + fmt(x) + ', ' + fmt(y) : 'no cell at ' + fmt(x) + ', ' + fmt(y); el.appendChild(head);
+  for (const q of list.slice(0, 40)) {
+    const d = document.createElement('div'); d.className = 'it'; const nm = await nameOf(q);
+    d.textContent = M.masters[q.m][0]; const s = document.createElement('small'); s.textContent = (nm || '(no name)') + '  [' + fmt(q.x0) + ', ' + fmt(q.y0) + ' .. ' + fmt(q.x1) + ', ' + fmt(q.y1) + ']'; d.appendChild(s);
+    d.onclick = () => { picked = q; draw(); }; el.appendChild(d);
+  }
+}
+async function at(x, y) { const l = (await visible(x, y, x, y)).filter((q) => q.x0 <= x && x <= q.x1 && q.y0 <= y && y <= q.y1); picked = l[0] || null; show(l, x, y); draw(); }
+function zoom(f, px, py) { const r = cv.getBoundingClientRect(), x = lx(px === undefined ? r.width / 2 : px, r), y = ly(py === undefined ? r.height / 2 : py, r); view.s *= f; view.cx = x - ((px === undefined ? r.width / 2 : px) - r.width / 2) / view.s; view.cy = y + ((py === undefined ? r.height / 2 : py) - r.height / 2) / view.s; draw(); }
+function goBox(b) { const r = cv.getBoundingClientRect(), w = Math.max(b[2] - b[0], M.typical * 14), h = Math.max(b[3] - b[1], M.typical * 14); view = { cx: (b[0] + b[2]) / 2, cy: (b[1] + b[3]) / 2, s: Math.min(r.width / w, r.height / h) }; draw(); }
+function units() { $('um').textContent = um ? 'microns' : 'layout units'; $('sum').textContent = M.n.toLocaleString() + ' placements in ' + M.top + ' - ' + fmt(M.ext[2] - M.ext[0]) + ' x ' + fmt(M.ext[3] - M.ext[1]) + (um ? ' um' : ' units'); }
+(async function () {
+  M = await (await fetch('d/meta.json')).json(); dens = new Uint8Array(await (await fetch('d/dens.bin')).arrayBuffer());
+  all = !M.masters.some((m) => m[1]);        // nothing has an outline of its own: show everything
+  $('ttl').textContent = M.title; document.title = M.title; units(); fit();
+  const mk = $('marks');
+  if (M.marks.length) { const h = document.createElement('h3'); h.textContent = M.marks.length + ' marked'; mk.appendChild(h); }
+  M.marks.forEach((m) => { const d = document.createElement('div'); d.className = 'it'; d.textContent = m.label; const s = document.createElement('small'); s.textContent = m.note; d.appendChild(s); d.onclick = () => { goBox(m.box); at((m.box[0] + m.box[2]) / 2, (m.box[1] + m.box[3]) / 2); }; mk.appendChild(d); });
+  let drag = null, moved = 0; const pts = new Map();
+  cv.addEventListener('pointerdown', (e) => { cv.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.offsetX, e.offsetY]); drag = [e.offsetX, e.offsetY]; moved = 0; });
+  cv.addEventListener('pointermove', (e) => {
+    const r = cv.getBoundingClientRect(); $('pos').textContent = fmt(lx(e.offsetX, r)) + ', ' + fmt(ly(e.offsetY, r));
+    if (!pts.has(e.pointerId)) return;
+    if (pts.size === 2) { const o = [...pts.values()], before = Math.hypot(o[0][0] - o[1][0], o[0][1] - o[1][1]); pts.set(e.pointerId, [e.offsetX, e.offsetY]); const n = [...pts.values()], after = Math.hypot(n[0][0] - n[1][0], n[0][1] - n[1][1]); if (before > 0) zoom(after / before, (n[0][0] + n[1][0]) / 2, (n[0][1] + n[1][1]) / 2); moved = 9; return; }
+    view.cx -= (e.offsetX - drag[0]) / view.s; view.cy += (e.offsetY - drag[1]) / view.s; moved += Math.abs(e.offsetX - drag[0]) + Math.abs(e.offsetY - drag[1]); drag = [e.offsetX, e.offsetY]; pts.set(e.pointerId, drag); draw();
+  });
+  const up = (e) => { if (pts.has(e.pointerId) && pts.size === 1 && moved < 4) { const r = cv.getBoundingClientRect(); at(lx(e.offsetX, r), ly(e.offsetY, r)); } pts.delete(e.pointerId); };
+  cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', (e) => pts.delete(e.pointerId));
+  cv.addEventListener('wheel', (e) => { e.preventDefault(); zoom(Math.exp(-e.deltaY * 0.0015), e.offsetX, e.offsetY); }, { passive: false });
+  $('zi').onclick = () => zoom(1.6); $('zo').onclick = () => zoom(1 / 1.6); $('fit').onclick = () => { fit(); draw(); };
+  $('um').onclick = () => { um = !um; units(); };
+  const allBtn = () => { $('all').textContent = all ? 'all cells' : 'outlined cells'; }; allBtn();
+  $('all').onclick = () => { all = !all; allBtn(); draw(); };
+  $('go').addEventListener('keydown', (e) => { if (e.key !== 'Enter') return; const p = e.target.value.split(/[ ,]+/).map(Number); if (p.length < 2 || p.some(isNaN)) return; const x = um ? p[0] * M.unit : p[0], y = um ? p[1] * M.unit : p[1]; goBox([x, y, x, y]); at(x, y); });
+  addEventListener('resize', draw);
+  // a link can point at a place: index.html#at=X,Y in layout units
+  const h = /at=(-?[\d.]+),(-?[\d.]+)/.exec(location.hash);
+  if (h) { const x = Number(h[1]), y = Number(h[2]); goBox([x, y, x, y]); at(x, y); } else draw();
+})().catch((e) => { $('info').textContent = 'Could not load the data: ' + e + '. Open this page through a web server, not as a file.'; });
+</script></body></html>
+'''
+
+
+class Stop(Exception):
+    pass
+
+
+def is_sqlite(path):
+    try:
+        with open(path, 'rb') as f:
+            return f.read(15) == b'SQLite format 3'
+    except OSError:
+        return False
+
+
+def read_marks(path):
+    """Overlapping pairs of a "verify.py overlap" report: [{'label', 'note', 'box'}]."""
+    out = []
+    try:
+        lines = open(path, errors='replace').read().splitlines()
+    except OSError as e:
+        raise Stop('cannot read %s: %s' % (path, e))
+    for ln in lines:
+        c = ln.split('\t')
+        if len(c) >= 13 and c[0].isdigit():
+            try:
+                box = [int(v) for v in c[9:13]]
+            except ValueError:
+                continue
+            out.append({'label': '%s / %s' % (c[4] or c[1], c[8] or c[5]), 'note': '%s and %s overlap by %s' % (c[1], c[5], c[0]), 'box': box})
+    return out
+
+
+def build(db, out, parent=None, marks=(), title=None):
+    """Write the page and its data for the placements of one parent cell. Returns a summary dict."""
+    c = sqlite3.connect(db)
+    try:
+        tabs = set(r[0] for r in c.execute("select name from sqlite_master where type='table'"))
+        if not {'cell', 'place', 'meta'} <= tabs:
+            raise Stop('%s is not a placement table made by table.py or "table export" (tables found: %s)' % (db, ', '.join(sorted(tabs)) or 'none'))
+        meta = dict(c.execute('select key, value from meta'))
+        top = parent or meta['top']
+        row = c.execute('select id from cell where name = ?', (top,)).fetchone()
+        if not row:
+            raise Stop('no cell named %s' % top)
+        cells = {i: n for i, n in c.execute('select id, name from cell')}
+        outlined = {i: int(b == 1) for i, b in c.execute('select id, box_src from cell')}
+        rows = c.execute('select child, ifnull(name, \'\'), x0, y0, x1, y1 from place where parent = ? order by y0, x0, child, name', (row[0],)).fetchall()
+    finally:
+        c.close()
+    if not rows:
+        raise Stop('%s places no cells' % top)
+    x0 = min(r[2] for r in rows); y0 = min(r[3] for r in rows); x1 = max(r[4] for r in rows); y1 = max(r[5] for r in rows)
+    if min(x0, y0) < -2 ** 31 or max(x1, y1) >= 2 ** 31:
+        raise Stop('coordinates do not fit 32 bits')
+    n = len(rows); nc = max(1, min(64, int(math.ceil(math.sqrt(n / 8000.0)))))
+    cw = -(-(x1 - x0 + 1) // nc); ch = -(-(y1 - y0 + 1) // nc)
+    ids = sorted(set(r[0] for r in rows)); mi = {cid: k for k, cid in enumerate(ids)}
+    if len(ids) > 65535:
+        raise Stop('more than 65535 cell types under %s' % top)
+    d = os.path.join(out, 'd')
+    if os.path.isdir(d):
+        shutil.rmtree(d)
+    os.makedirs(d)
+    bufs = [bytearray() for _ in range(nc * nc)]; names = [[] for _ in range(nc * nc)]; dens = [0] * (PX * PX); big = []
+    sx = (x1 - x0 + 1) / float(PX); sy = (y1 - y0 + 1) / float(PX); maxw = maxh = 1; typ = []
+    for child, nm, ax, ay, bx, by in rows:
+        w, h = bx - ax, by - ay
+        if w > 65535 or h > 65535 or w > 4 * cw or h > 4 * ch:       # too large for a tile row: kept in meta, always drawn
+            big.append([ax, ay, bx, by, mi[child], nm]); continue
+        k = ((ay - y0) // ch) * nc + (ax - x0) // cw
+        bufs[k] += ROW.pack(ax, ay, w, h, mi[child], 0); names[k].append(nm.replace('\n', ' '))
+        if outlined.get(child):
+            dens[(PX - 1 - min(PX - 1, int((ay - y0) / sy))) * PX + min(PX - 1, int((ax - x0) / sx))] += 1
+        maxw = max(maxw, w); maxh = max(maxh, h)
+        if outlined.get(child):
+            typ.append(max(w, h))
+    for k in range(nc * nc):
+        with open(os.path.join(d, 'c_%d.bin' % k), 'wb') as f:
+            f.write(bufs[k])
+        with open(os.path.join(d, 'n_%d.txt' % k), 'w') as f:
+            f.write('\n'.join(names[k]))
+    ref = sorted(v for v in dens if v)
+    mx = ref[int(len(ref) * 0.995)] if ref else 1
+    with open(os.path.join(d, 'dens.bin'), 'wb') as f:
+        f.write(bytes(bytearray(min(255, max(1, int(round(255.0 * v / mx)))) if v else 0 for v in dens)))
+    title = title or '%s: placed cells' % top
+    info = {'title': title, 'ext': [x0, y0, x1, y1], 'nc': nc, 'cw': cw, 'ch': ch, 'px': PX, 'unit': float(meta.get('grid_per_um') or 1), 'n': n, 'top': top,
+            'boundary': meta.get('boundary', ''), 'masters': [[cells[i], outlined.get(i, 0)] for i in ids], 'big': big, 'maxw': maxw, 'maxh': maxh,
+            'typical': sorted(typ)[len(typ) // 2] if typ else max(maxw, maxh), 'marks': list(marks)}
+    with open(os.path.join(d, 'meta.json'), 'w') as f:
+        json.dump(info, f)
+    with open(os.path.join(out, 'index.html'), 'w') as f:
+        f.write(PAGE.replace('__TITLE__', title.replace('&', '&amp;').replace('<', '&lt;')))
+    return {'placements': n, 'tiles': nc * nc, 'in_tiles': n - len(big), 'large': len(big), 'cell_types': len(ids), 'marks': len(marks), 'top': top,
+            'bytes': sum(len(b) for b in bufs), 'outlined_types': sum(1 for i in ids if outlined.get(i)), 'boundary': meta.get('boundary', '')}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('source'); ap.add_argument('out')
+    ap.add_argument('--boundary'); ap.add_argument('--parent'); ap.add_argument('--marks'); ap.add_argument('--title'); ap.add_argument('--work')
+    a = ap.parse_args(argv)
+    tmp = None
+    try:
+        if not os.path.isfile(a.source):
+            raise Stop('no such file: %s' % a.source)
+        marks = read_marks(a.marks) if a.marks else []
+        if is_sqlite(a.source):
+            db = a.source
+        else:
+            if not a.boundary:
+                raise Stop('%s is a layout: give --boundary, the layer that holds the outline of a cell (for example 100.0)' % a.source)
+            sys.path.insert(0, HERE)
+            import verify
+            try:
+                work = verify.work_dir(a.work)
+                db, tmp, _ = verify.build_db(verify.as_oas(a.source, work), verify.layer(a.boundary, '--boundary'), work)
+            except verify.CannotJudge as e:
+                raise Stop(str(e))
+        s = build(db, a.out, a.parent, marks, a.title)
+    except Stop as e:
+        sys.stderr.write('error: %s\n' % e)
+        return 2
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if not s['outlined_types']:
+        sys.stderr.write('warning: no cell placed in %s has a shape on the boundary layer %s; every box is only the extent of what the cell contains. Is the boundary layer right?\n' % (s['top'], s['boundary']))
+    print('wrote %s/index.html: %d placements of %d cell types under %s, %d tiles (%.1f MB), %d very large, %d marks' % (
+        a.out, s['placements'], s['cell_types'], s['top'], s['tiles'], s['bytes'] / 1e6, s['large'], s['marks']))
+    print('open it through a web server, for example:  cd %s && python3 -m http.server' % a.out)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+__TABLE_SH_END_OF_VIEW_PY__
 cat > "$1/SKILL.md" <<'__TABLE_SH_END_OF_SKILL_MD__'
 ---
 name: layout-verify
-description: Three fixed screens for a layout sign-off flow, each with a written rule, a one-line PASS / FAIL and an exit code - (1) do placed cells overlap inside one parent (before DRC), (2) does the metal agree with the names on it - 0 short, 0 open, 0 floating label, with labels from the layout, a text file or a DEF (before LVS, or when there is no LVS tool), (3) did a change add violations between two KLayout DRC reports. For the judge of a verification stage; not a full DRC or LVS. Use for "do any cells overlap", "check for opens and shorts", "does the layout match the DEF", "did DRC get worse", "check-drc / check-lvs stage".
+description: Three fixed screens for a layout sign-off flow (plus a static page that shows where the cells are), each with a written rule, a one-line PASS / FAIL and an exit code - (1) do placed cells overlap inside one parent (before DRC), (2) does the metal agree with the names on it - 0 short, 0 open, 0 floating label, with labels from the layout, a text file or a DEF (before LVS, or when there is no LVS tool), (3) did a change add violations between two KLayout DRC reports. For the judge of a verification stage; not a full DRC or LVS. Use for "do any cells overlap", "check for opens and shorts", "does the layout match the DEF", "did DRC get worse", "check-drc / check-lvs stage".
 ---
 # layout-verify: three screens for a sign-off flow
 
@@ -7246,6 +7690,38 @@ python3 $V drcdiff BASE.lyrdb NEW.lyrdb [--allow RULE ...] [--out REPORT]
   matters is what this change added.
 - Both reports must come from the same deck with the same options.
 
+## The three as one gated flow
+
+```sh
+python3 <this folder>/flow.py CASE.json --out DIR [--keep-going]
+```
+
+`CASE.json` says what to check (layout, boundary layer, the two DRC reports, metal and via layers, DEF); `drc` and `connect` may be
+left out, and that gate is then recorded as not configured. The order is fixed: overlap, drcdiff, connect. **A gate that fails or
+cannot judge stops the flow**: the gates after it are recorded as blocked, never as passed. `--keep-going` runs them anyway to see
+everything at once; the verdict stays with the first gate that did not pass.
+
+Written to DIR: one report per gate (`01_overlap.txt` ..., first line PASS / FAIL), `flow.json` (every gate: status, verdict line,
+seconds, command, report file) and `loop.json` (the same as steps for a flow view). Exit code: 0 every configured gate passed,
+1 a gate failed, 2 a gate could not judge or the case file is wrong.
+
+## See where the cells are: a static page
+
+```sh
+python3 <this folder>/view.py LAYOUT_OR_DB OUT_DIR [--boundary 100.0] [--parent CELL] [--marks REPORT] [--title TEXT]
+```
+
+- Takes a layout (then `--boundary` is needed and the table is built first) or a database already built by `table.py` /
+  `table export`. Writes `OUT_DIR/index.html` and a folder `d/`; there is no server-side code. The data is cut into tiles and the
+  page only loads the tiles on screen.
+- Zoomed out it shows a density map; zoomed in, one box per cell. Click a cell for its type, name and box; type `x,y` to go to a
+  point and list the cells on it.
+- `--marks` takes a report written by `verify.py overlap`: every overlapping pair becomes a red box and a line in a list; clicking
+  the line goes there. A link can point at a place: `index.html#at=X,Y` (layout units), so a finding in a report can link to it.
+- Cells without an outline shape of their own (vias, routing blocks) are hidden until switched on in the page. With the wrong
+  boundary layer the page is still written, with a warning.
+- Open the page through a web server (for example `python3 -m http.server` in OUT_DIR), not as a file.
+
 ## Input formats and speed
 
 - A `.gds` layout is converted first with KLayout (it must be on PATH, or set `KLAYOUT`); the converted file is kept in the work
@@ -7268,7 +7744,9 @@ table.c 125877 5426d0e3779497adb4f933b631bfb384dcaee2e3e5eb1a24942d75a7dc4de6da
 check.py 40192 e1c2e7b6519b6aab182d9d4c10ff8d91844bb21bdffc409044694221b9c5de79
 check.c 43067 b877bda5cc6170562ff2bf2282fedf8128c4523182ae1763eb237631ddcd674c
 verify.py 20101 21bd20dae30b8953c9de8672e45c4211d301309bc7f0af0cb8a49e56efc309ca
-SKILL.md 5964 c062e1f9f7d70875c6835c1b1c19e0cd322d35754ba7736f60b0010a8fb40451'
+flow.py 7523 e24270d62563da4a719eb430eb55e54eba1f1eea9c517e8c23cefd6773652fca
+view.py 21204 51c3978edcba977d87f349f381c29d65e6edbcd016569e02df275a6531e48727
+SKILL.md 8097 c061787f76e8494119640acedbe59f63e9e1d483f8c04f0ae251fefafaf1fd7f'
 
 if [ "${LIST:-0}" = 1 ]; then
   printf '%s\n' "$MANIFEST"; exit 0
@@ -7292,6 +7770,7 @@ if [ -z "$CC" ]; then
   echo "  python3 $DIR/table.py --help"
   echo "  python3 $DIR/check.py --help"
   echo "  python3 $DIR/verify.py overlap|connect|drcdiff ...      verdicts for a flow; read $DIR/SKILL.md"
+  echo "  python3 $DIR/view.py LAYOUT_OR_DB OUT_DIR                a static page that shows where the cells are"
   exit 0
 fi
 build() {  # build OUT SOURCE : try the fullest variant first
@@ -7313,3 +7792,4 @@ echo "  $DIR/table build LAYOUT OUT.odb [--shapes 68/20,69/20]      then: at / r
 echo "  $DIR/check LAYOUT --metal M1=68/20 --metal M2=69/20 --via VIA1=68/44:M1:M2 --label 68/5=M1 --exact"
 echo "  python3 $DIR/table.py --help      python3 $DIR/check.py --help"
 echo "  python3 $DIR/verify.py overlap|connect|drcdiff ...      verdicts for a flow; read $DIR/SKILL.md"
+echo "  python3 $DIR/view.py LAYOUT_OR_DB OUT_DIR                a static page that shows where the cells are"
